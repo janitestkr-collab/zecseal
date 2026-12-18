@@ -3077,3 +3077,453 @@ test('T75 (P2-6): subtitle (.hero-description) enforces text-wrap: balance and r
     );
   }
 });
+
+test('T76 (P1-2 residual): BSC partial reserve/token error combos, both-tokens-missing invalid reserves, and sibling partial errors NEVER hide conflicts behind fallback', async () => {
+  const bBytes = serializeB(SYNTH_B_DATA);
+  const healthyBsc = makeMockBscFetch();
+  const recheckHosts = ['https://bsc-rpc.publicnode.com', 'https://bscrpc.pancakeswap.finance'];
+
+  const makeReservesReply = (r0, r1, tp) => ({
+    jsonrpc: '2.0',
+    id: 18,
+    result: '0x' + abiWordUint(r0) + abiWordUint(r1) + abiWordUint(tp),
+  });
+  const headerNotFound = (id) => ({
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32000, message: 'header not found' },
+  });
+  const tokenReply = (id, addr) => ({
+    jsonrpc: '2.0',
+    id,
+    result: '0x' + abiWordAddress(addr),
+  });
+
+  const runBatch3Combo = async (badHost, repliesForBatch3) => {
+    return verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+      fetchFn: async (url, init) => {
+        if (String(url) === badHost) {
+          const body = JSON.parse(String(init.body));
+          const items = Array.isArray(body) ? body : [body];
+          if (items.some((r) => r.id === 18)) {
+            return new Response(JSON.stringify(repliesForBatch3), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+        }
+        return healthyBsc(url, init);
+      },
+    });
+  };
+
+  // All 6 R3 audit combinations across PublicNode and PancakeSwap:
+  // (1-2) id 16 error + id 18 tp+1 on PublicNode & PancakeSwap
+  // (3-4) id 17 error + id 18 tp+1 on PublicNode & PancakeSwap
+  // (5-6) id 16 valid + id 17 error + id 18 r0+1 on PublicNode & PancakeSwap
+  for (const host of recheckHosts) {
+    const id16ErrTp = await runBatch3Combo(host, [
+      headerNotFound(16),
+      tokenReply(17, BSC_CONTRACTS.wbnb),
+      makeReservesReply(SYNTH_B_DATA.rz, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp + 1n),
+    ]);
+    assert.equal(id16ErrTp.status, 'mismatch', `${host}: id16 err + tp+1 must be mismatch`);
+
+    const id17ErrTp = await runBatch3Combo(host, [
+      tokenReply(16, BSC_CONTRACTS.zec),
+      headerNotFound(17),
+      makeReservesReply(SYNTH_B_DATA.rz, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp + 1n),
+    ]);
+    assert.equal(id17ErrTp.status, 'mismatch', `${host}: id17 err + tp+1 must be mismatch`);
+
+    const id17ErrR0 = await runBatch3Combo(host, [
+      tokenReply(16, BSC_CONTRACTS.zec),
+      headerNotFound(17),
+      makeReservesReply(SYNTH_B_DATA.rz + 1n, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp),
+    ]);
+    assert.equal(id17ErrR0.status, 'mismatch', `${host}: id16 valid + id17 err + r0+1 must be mismatch`);
+  }
+
+  // id 16 error + id 17 valid (alone) determines token order: both r0+1 and wrong-order reserves -> mismatch
+  const id16ErrId17WbnbR0 = await runBatch3Combo(recheckHosts[0], [
+    headerNotFound(16),
+    tokenReply(17, BSC_CONTRACTS.wbnb),
+    makeReservesReply(SYNTH_B_DATA.rz + 1n, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp),
+  ]);
+  assert.equal(id16ErrId17WbnbR0.status, 'mismatch');
+
+  const id16ErrId17ZecWrongOrder = await runBatch3Combo(recheckHosts[1], [
+    headerNotFound(16),
+    tokenReply(17, BSC_CONTRACTS.zec),
+    // token1 === ZEC means r0 must be rw and r1 must be rz; supplying (rz, rw) conflicts!
+    makeReservesReply(SYNTH_B_DATA.rz, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp),
+  ]);
+  assert.equal(id16ErrId17ZecWrongOrder.status, 'mismatch');
+
+  // Both id 16 and id 17 fail: invalid reserves (matching neither (rz, rw) nor (rw, rz)) -> mismatch
+  const bothTokensErrInvalidReserves = await runBatch3Combo(recheckHosts[0], [
+    headerNotFound(16),
+    headerNotFound(17),
+    makeReservesReply(SYNTH_B_DATA.rz + 1n, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp),
+  ]);
+  assert.equal(bothTokensErrInvalidReserves.status, 'mismatch');
+
+  // Both id 16 and id 17 fail: tp mismatch -> mismatch
+  const bothTokensErrBadTp = await runBatch3Combo(recheckHosts[1], [
+    headerNotFound(16),
+    headerNotFound(17),
+    makeReservesReply(SYNTH_B_DATA.rz, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp + 1n),
+  ]);
+  assert.equal(bothTokensErrBadTp.status, 'mismatch');
+
+  // Negative control: both id 16 and id 17 fail, id 18 matches exact (rz, rw, tp) -> genuine single_source with fallback
+  const bothTokensErrMatchingReserves = await runBatch3Combo(recheckHosts[0], [
+    headerNotFound(16),
+    headerNotFound(17),
+    makeReservesReply(SYNTH_B_DATA.rz, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp),
+  ]);
+  assert.equal(bothTokensErrMatchingReserves.status, 'single_source');
+  assert.equal(bothTokensErrMatchingReserves.fallbackOrigin, 'https://bsc-dataseed.bnbchain.org');
+
+  // Sibling batch check 1: Batch 1 malformed chainId (format error) + conflicting block hash -> mismatch (no hiding behind format error)
+  const batch1MalformedChainConflictBlock = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === recheckHosts[0]) {
+        const body = JSON.parse(String(init.body));
+        const items = Array.isArray(body) ? body : [body];
+        if (items.some((r) => r.method === 'eth_chainId')) {
+          return new Response(
+            JSON.stringify([
+              { jsonrpc: '2.0', id: 1, result: 'not-hex' },
+              {
+                jsonrpc: '2.0',
+                id: 2,
+                result: {
+                  number: '0x' + SYNTH_B_DATA.blockNumber.toString(16),
+                  hash: '0x' + 'ee'.repeat(32),
+                  timestamp: '0x' + SYNTH_B_DATA.blockTime.toString(16),
+                },
+              },
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+      }
+      return healthyBsc(url, init);
+    },
+  });
+  assert.equal(batch1MalformedChainConflictBlock.status, 'mismatch');
+
+  // Sibling batch check 2: Batch 3 malformed id 16 (format error) + conflicting id 18 tp -> mismatch
+  const batch3MalformedToken0ConflictTp = await runBatch3Combo(recheckHosts[1], [
+    { jsonrpc: '2.0', id: 16, result: '0x1234' },
+    headerNotFound(17),
+    makeReservesReply(SYNTH_B_DATA.rz, SYNTH_B_DATA.rw, SYNTH_B_DATA.tp + 1n),
+  ]);
+  assert.equal(batch3MalformedToken0ConflictTp.status, 'mismatch');
+});
+
+test('T77 (P1 new): pending Noir wallet connect discarded on manual check/open/sample so late resolve/reject preserves manual quote, 0 stray listeners, and issue signing; active connected wallet listeners stay intact', async () => {
+  const manualUa = makeSyntheticShieldedUa(0x55);
+  const walletUa = makeSyntheticShieldedUa(0x66);
+  const acct = '0x1111111111111111111111111111111111111111';
+  const wWei = 1_000_000_000_000_000n;
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
+  const freshB = {
+    ...SYNTH_B_DATA,
+    blockTime: nowSec - 15n,
+    tp: nowSec - 300n,
+    startedAt: nowSec - 45n,
+    updatedAt: nowSec - 45n,
+  };
+  const freshZ = {
+    ...SYNTH_Z_DATA,
+    time: nowSec - 20n,
+  };
+  const expectedQuote = computeBscQuote(freshB, wWei);
+  assert.equal(expectedQuote.ok, true);
+  const expectedZecStr = formatZatoshiToZec(expectedQuote.zZatoshi);
+
+  const rawZHash = reverseBytes(freshZ.hash);
+  const zBlockPayload = concatBytes(
+    makeProtoFieldVarint(2, freshZ.height),
+    makeProtoFieldBytes(3, rawZHash),
+    makeProtoFieldVarint(5, freshZ.time)
+  );
+  const zTreePayload = concatBytes(
+    makeProtoFieldBytes(1, new TextEncoder().encode('main')),
+    makeProtoFieldVarint(2, freshZ.height),
+    makeProtoFieldBytes(3, new TextEncoder().encode(bytesToHex(freshZ.hash))),
+    makeProtoFieldVarint(4, freshZ.time),
+    makeProtoFieldBytes(5, new TextEncoder().encode('aabb')),
+    makeProtoFieldBytes(6, new TextEncoder().encode('ccdd'))
+  );
+  const zTipPayload = concatBytes(
+    makeProtoFieldVarint(1, freshZ.height + 2n),
+    makeProtoFieldBytes(2, rawZHash)
+  );
+  const bscMock = makeMockBscFetch({
+    blockTimeHex: '0x' + freshB.blockTime.toString(16),
+    tp: freshB.tp,
+    updatedAt: freshB.updatedAt,
+  });
+  // Override startedAt inside latestRoundData to match freshB
+  const combinedFetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('zec.rocks') || u.includes('deltarpc.com')) {
+      if (u.endsWith('/GetLightdInfo')) {
+        return new Response(
+          makeGrpcResponse(makeProtoFieldBytes(4, new TextEncoder().encode('main'))),
+          { status: 200, headers: { 'content-type': 'application/grpc-web+proto' } }
+        );
+      }
+      if (u.endsWith('/GetLatestBlock')) {
+        return new Response(makeGrpcResponse(zTipPayload), {
+          status: 200,
+          headers: { 'content-type': 'application/grpc-web+proto' },
+        });
+      }
+      if (u.endsWith('/GetBlock')) {
+        return new Response(makeGrpcResponse(zBlockPayload), {
+          status: 200,
+          headers: { 'content-type': 'application/grpc-web+proto' },
+        });
+      }
+      if (u.endsWith('/GetTreeState')) {
+        return new Response(makeGrpcResponse(zTreePayload), {
+          status: 200,
+          headers: { 'content-type': 'application/grpc-web+proto' },
+        });
+      }
+    }
+    const body = JSON.parse(String(init.body));
+    const items = Array.isArray(body) ? body : [body];
+    if (items.some((r) => r.id === 21)) {
+      const baseRes = await bscMock(url, init);
+      const arr = await baseRes.json();
+      const patched = (Array.isArray(arr) ? arr : [arr]).map((item) => {
+        if (item.id === 21) {
+          return {
+            ...item,
+            result:
+              '0x' +
+              abiWordUint(freshB.roundId) +
+              abiWordUint(freshB.answer) +
+              abiWordUint(freshB.startedAt) +
+              abiWordUint(freshB.updatedAt) +
+              abiWordUint(freshB.answeredInRound),
+          };
+        }
+        return item;
+      });
+      return new Response(JSON.stringify(Array.isArray(arr) ? patched : patched[0]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return bscMock(url, init);
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = combinedFetch;
+
+  const attached = new Map();
+  const totalAttached = () => [...attached.values()].reduce((acc, s) => acc + s.size, 0);
+  let pendingConnectMode = 'hold';
+  let settlePendingConnect = null;
+  let issueCallCount = 0;
+
+  const mockNoirWallet = {
+    isNoirWallet: true,
+    version: '2.1.0',
+    zcash: {
+      request: async ({ method }) => {
+        if (method === 'zcash_getAccounts') return null;
+        if (method === 'zcash_requestAccounts') {
+          if (pendingConnectMode === 'hold') {
+            return new Promise((resolve, reject) => {
+              settlePendingConnect = { resolve, reject };
+            });
+          }
+          return { transparent: 't1x', shielded: walletUa };
+        }
+        if (method === 'zcash_getAddresses') {
+          return { transparent: 't1x', shielded: walletUa };
+        }
+        throw new Error(`Unexpected wallet method ${method}`);
+      },
+      on: (ev, fn) => {
+        const set = attached.get(ev) ?? new Set();
+        set.add(fn);
+        attached.set(ev, set);
+      },
+      removeListener: (ev, fn) => {
+        const set = attached.get(ev);
+        if (set) {
+          set.delete(fn);
+          if (set.size === 0) attached.delete(ev);
+        }
+      },
+    },
+  };
+
+  const harness = createMiniAppHarness({
+    noirwallet: mockNoirWallet,
+    onWorkerMessage(msg, worker) {
+      queueMicrotask(() => {
+        try {
+          if (msg.type === 'inspect_ua') {
+            worker.emit({ id: msg.id, ok: true, data: inspectZip316(msg.input) });
+            return;
+          }
+          if (msg.type === 'issue') {
+            issueCallCount++;
+            const issued = issueReceipt({
+              mode: msg.mode,
+              ua: msg.ua,
+              bscAccount: msg.bscAccount,
+              wWei: BigInt(msg.wWeiStr),
+              agreedZatoshi: msg.agreedZatoshiStr ? BigInt(msg.agreedZatoshiStr) : undefined,
+              zData: deserializeZ(hexToBytesStrict(msg.zHex, 108)),
+              bData: deserializeB(hexToBytesStrict(msg.bHex, 232)),
+              nowSec: BigInt(Math.floor(Date.now() / 1000)),
+            });
+            worker.emit({
+              id: msg.id,
+              ok: true,
+              data: {
+                receiptJson: issued.receiptJson,
+                mB64: issued.mB64,
+                zZecFormatted: formatZatoshiToZec(issued.zZatoshi),
+                usdReference: issued.usdReference,
+                canAcknowledge: msg.mode === 'order',
+                summary: summarizeForTestWorker(issued.receiptJson),
+              },
+            });
+            return;
+          }
+          worker.emit({ id: msg.id, ok: false, error: `Unhandled ${msg.type}` });
+        } catch (err) {
+          worker.emit({ id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+    },
+  });
+
+  const fillOrder = (uaVal) => {
+    if (uaVal !== null) {
+      const uaInput = harness.byId.get('input-order-ua');
+      uaInput.value = uaVal;
+      uaInput.dispatchEvent('input');
+    }
+    const acctInput = harness.byId.get('input-order-bsc');
+    acctInput.value = acct;
+    acctInput.dispatchEvent('input');
+    const wInput = harness.byId.get('input-order-wbnb');
+    wInput.value = '0.001';
+    wInput.dispatchEvent('input');
+    const zInput = harness.byId.get('input-order-zec');
+    zInput.value = expectedZecStr;
+    zInput.dispatchEvent('input');
+  };
+
+  try {
+    // 1. Late RESOLVE after manual check creates quote
+    pendingConnectMode = 'hold';
+    harness.byId.get('btn-use-my-order').click();
+    harness.byId.get('btn-read-noir').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(totalAttached(), 3, 'pending wallet connect registers 3 listeners');
+
+    fillOrder(manualUa);
+    harness.byId.get('primary-cta').click();
+    assert.equal(totalAttached(), 0, 'manual check must immediately detach pending wallet listeners');
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(harness.byId.get('hero-title').textContent, `Pool reference of ${expectedZecStr} ZEC`);
+    assert.equal(harness.byId.get('primary-cta').textContent, 'Sign request');
+    assert.equal(harness.byId.get('work-panel').hidden, false);
+
+    // Resolve stale pending connect LATE!
+    settlePendingConnect.resolve({ transparent: 't1x', shielded: walletUa });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Must keep quote intact, 0 stray listeners, NEVER show "Request signed" prematurely!
+    assert.equal(totalAttached(), 0, 'late wallet resolve must leave 0 stray listeners');
+    assert.equal(harness.byId.get('hero-title').textContent, `Pool reference of ${expectedZecStr} ZEC`);
+    assert.equal(harness.byId.get('work-panel').hidden, false);
+    assert.equal(issueCallCount, 0);
+
+    // Click Sign request -> real worker `issue` runs once, THEN "Request signed" + memo ref + Save receipt!
+    harness.byId.get('primary-cta').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(issueCallCount, 1);
+    assert.equal(harness.byId.get('hero-title').textContent, 'Request signed');
+    assert.equal(harness.byId.get('primary-cta').textContent, 'Save receipt');
+    assert.equal(harness.byId.get('issued-memo-ref').textContent.length, 43);
+
+    // 2. Late REJECT after manual check creates quote
+    harness.byId.get('brand-reset').click();
+    harness.byId.get('btn-use-my-order').click();
+    harness.byId.get('btn-read-noir').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(totalAttached(), 3);
+
+    fillOrder(manualUa);
+    harness.byId.get('primary-cta').click();
+    assert.equal(totalAttached(), 0);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(harness.byId.get('hero-title').textContent, `Pool reference of ${expectedZecStr} ZEC`);
+
+    settlePendingConnect.reject(new Error('User rejected late'));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(totalAttached(), 0);
+    assert.equal(harness.byId.get('hero-title').textContent, `Pool reference of ${expectedZecStr} ZEC`);
+
+    harness.byId.get('primary-cta').click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(issueCallCount, 2);
+    assert.equal(harness.byId.get('hero-title').textContent, 'Request signed');
+    assert.equal(harness.byId.get('primary-cta').textContent, 'Save receipt');
+
+    // 3. Pending wallet discarded on Open receipt (file open)
+    harness.byId.get('brand-reset').click();
+    harness.byId.get('btn-use-my-order').click();
+    harness.byId.get('btn-read-noir').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(totalAttached(), 3);
+    harness.byId.get('header-open-receipt').click();
+    assert.equal(totalAttached(), 0);
+    settlePendingConnect.resolve({ transparent: 't1x', shielded: walletUa });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(totalAttached(), 0);
+    assert.equal(harness.byId.get('hero-title').textContent, 'Open a receipt');
+
+    // 4. ALREADY connected wallet keeps 3 active listeners across manual check & quote; accountsChanged wipes cleanly to order_input (NEVER "Request signed")
+    harness.byId.get('brand-reset').click();
+    pendingConnectMode = 'immediate';
+    harness.byId.get('btn-use-my-order').click();
+    harness.byId.get('btn-read-noir').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.byId.get('input-order-ua').value, walletUa);
+    assert.equal(totalAttached(), 3, 'active connected wallet keeps 3 listeners');
+
+    fillOrder(null);
+    harness.byId.get('primary-cta').click();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(harness.byId.get('hero-title').textContent, `Pool reference of ${expectedZecStr} ZEC`);
+    assert.equal(totalAttached(), 3, 'active connected wallet listeners MUST stay intact after check');
+
+    // Active wallet fires accountsChanged while on quote screen -> wipes quote & returns to order_input
+    for (const fn of [...(attached.get('accountsChanged') ?? [])]) fn();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(totalAttached(), 0);
+    assert.equal(harness.byId.get('hero-title').textContent, 'Check a ZEC receipt');
+    assert.equal(harness.byId.get('primary-cta').textContent, 'Check both chains');
+    assert.equal(harness.byId.get('input-order-ua').value, '');
+    assert.equal(harness.byId.get('input-order-bsc').value, '');
+  } finally {
+    harness.cleanup();
+    globalThis.fetch = prevFetch;
+  }
+});

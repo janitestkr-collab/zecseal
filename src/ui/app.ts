@@ -306,6 +306,7 @@ export function initZecSealApp(): void {
   let requestGeneration = 0;
   let compareGen = 0;
   let walletConnectGen = 0;
+  let walletConnectInFlight = false;
   let activeAbort: AbortController | null = null;
   let detachWalletListeners: (() => void) | null = null;
   const activeObjectUrls = new Set<string>();
@@ -354,6 +355,7 @@ export function initZecSealApp(): void {
 
   function detachWallet(): void {
     walletConnectGen++;
+    walletConnectInFlight = false;
     if (detachWalletListeners) {
       const fn = detachWalletListeners;
       detachWalletListeners = null;
@@ -363,6 +365,11 @@ export function initZecSealApp(): void {
         // ignore
       }
     }
+  }
+
+  function discardPendingWalletConnect(): void {
+    if (!walletConnectInFlight) return;
+    detachWallet();
   }
 
   function clearSensitiveDomImmediate(): void {
@@ -779,6 +786,27 @@ export function initZecSealApp(): void {
   }
 
   function render(): void {
+    // Guard screen invariants so "Request signed" NEVER renders without an actual issued receipt,
+    // and missing pendingQuote returns cleanly to order_input for recheck.
+    if (state.screen === 'order_confirm_quote' && !state.pendingQuote) {
+      state.screen = 'order_input';
+    } else if (
+      state.screen === 'order_issued' &&
+      (!state.receiptJson || !state.summary || !state.issuedMRef)
+    ) {
+      state.screen = state.pendingQuote ? 'order_confirm_quote' : 'order_input';
+    } else if (
+      state.screen === 'sample_issued' &&
+      (!state.receiptJson || !state.summary || !state.issuedMRef)
+    ) {
+      state.screen = 'sample_input';
+    } else if (
+      state.screen === 'ack_signed' &&
+      (!state.receiptJson || !state.summary || state.summary.kind !== 'ack')
+    ) {
+      state.screen = 'order_input';
+    }
+
     const copy = SCREEN_COPY[state.screen];
 
     let titleText = copy.title;
@@ -1092,6 +1120,7 @@ export function initZecSealApp(): void {
   }
 
   async function runMixedAddressDemo(): Promise<void> {
+    discardPendingWalletConnect();
     const myGen = requestGeneration;
     state.flowOrigin = 'sample';
     state.inlineError = '';
@@ -1116,6 +1145,7 @@ export function initZecSealApp(): void {
   async function runReadNoirWallet(): Promise<void> {
     detachWallet();
     const myWalletGen = walletConnectGen;
+    walletConnectInFlight = true;
     state.inlineError = '';
 
     const wipeToManualOrderEntry = (errMsg: string = UI_LABELS.errWalletUnavailable): void => {
@@ -1125,20 +1155,27 @@ export function initZecSealApp(): void {
       render();
     };
 
-    const res = await readShieldedAddressFromNoirWallet({
-      onSubscribe: (unsub) => {
-        if (myWalletGen !== walletConnectGen) {
-          unsub();
-          return;
-        }
-        detachWalletListeners = unsub;
-      },
-      isStale: () => myWalletGen !== walletConnectGen,
-      onInvalidate: () => {
-        if (myWalletGen !== walletConnectGen) return;
-        wipeToManualOrderEntry(UI_LABELS.errWalletUnavailable);
-      },
-    });
+    let res;
+    try {
+      res = await readShieldedAddressFromNoirWallet({
+        onSubscribe: (unsub) => {
+          if (myWalletGen !== walletConnectGen) {
+            unsub();
+            return;
+          }
+          detachWalletListeners = unsub;
+        },
+        isStale: () => myWalletGen !== walletConnectGen,
+        onInvalidate: () => {
+          if (myWalletGen !== walletConnectGen) return;
+          wipeToManualOrderEntry(UI_LABELS.errWalletUnavailable);
+        },
+      });
+    } finally {
+      if (myWalletGen === walletConnectGen) {
+        walletConnectInFlight = false;
+      }
+    }
 
     if (myWalletGen !== walletConnectGen) {
       res.unsubscribe?.();
@@ -1169,11 +1206,15 @@ export function initZecSealApp(): void {
       detachWalletListeners = res.unsubscribe ?? detachWalletListeners;
       state.orderUa = res.address;
       state.pendingQuote = null;
+      if (state.screen === 'order_confirm_quote') {
+        state.screen = 'order_input';
+      }
       render();
     }
   }
 
   async function runSampleCheckAndIssue(): Promise<void> {
+    discardPendingWalletConnect();
     abortInFlight();
     const myGen = ++requestGeneration;
     activeAbort = new AbortController();
@@ -1279,6 +1320,7 @@ export function initZecSealApp(): void {
   }
 
   async function runOrderCheckBothChains(): Promise<void> {
+    discardPendingWalletConnect();
     const startGen = requestGeneration;
     state.flowOrigin = 'order';
     state.inlineError = '';
@@ -1412,7 +1454,12 @@ export function initZecSealApp(): void {
   }
 
   async function runOrderSign(): Promise<void> {
-    if (!state.pendingQuote) return;
+    discardPendingWalletConnect();
+    if (!state.pendingQuote) {
+      state.screen = 'order_input';
+      render();
+      return;
+    }
     const myGen = requestGeneration;
     const pq = state.pendingQuote;
 
@@ -1502,6 +1549,7 @@ export function initZecSealApp(): void {
   }
 
   async function runSignAck(): Promise<void> {
+    discardPendingWalletConnect();
     if (!state.receiptJson) return;
     const myGen = requestGeneration;
     state.inlineError = '';
@@ -1910,6 +1958,7 @@ export function initZecSealApp(): void {
   primaryCtaBtn.addEventListener('click', () => {
     switch (state.screen) {
       case 'initial':
+        discardPendingWalletConnect();
         state.flowOrigin = 'sample';
         state.screen = 'sample_input';
         render();
@@ -1924,6 +1973,11 @@ export function initZecSealApp(): void {
         break;
 
       case 'order_confirm_quote':
+        if (!state.pendingQuote) {
+          state.screen = 'order_input';
+          render();
+          break;
+        }
         void runOrderSign();
         break;
 

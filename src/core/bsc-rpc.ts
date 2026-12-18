@@ -532,7 +532,11 @@ interface RawBlockHeader {
   timestamp: bigint;
 }
 
-function parseBlockHeader(raw: unknown, expectedBlockNumber?: bigint): RawBlockHeader {
+function parseBlockHeader(
+  raw: unknown,
+  expectedBlockNumber?: bigint,
+  expectedBData?: BPublicData
+): RawBlockHeader {
   if (raw === null) {
     throw new BscRpcError('historical_unavailable', 'BSC block not available on provider');
   }
@@ -540,21 +544,61 @@ function parseBlockHeader(raw: unknown, expectedBlockNumber?: bigint): RawBlockH
     throw new BscRpcError('format', 'Missing BSC block object');
   }
   const obj = raw as Record<string, unknown>;
-  const number = decodeHexQuantity(obj.number);
-  const timestamp = decodeHexQuantity(obj.timestamp);
-  if (typeof obj.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(obj.hash)) {
-    throw new BscRpcError('format', 'Invalid BSC block hash');
+  let firstFormatError: BscRpcError | null = null;
+  let number: bigint | undefined;
+  let timestamp: bigint | undefined;
+  let hashHex: string | undefined;
+  let hashBytes: Uint8Array | undefined;
+
+  try {
+    number = decodeHexQuantity(obj.number);
+    if (expectedBlockNumber !== undefined && number !== expectedBlockNumber) {
+      throw new BscRpcError('conflict', 'BSC block number mismatch');
+    }
+  } catch (err) {
+    if (isBscConflictError(err)) throw err;
+    firstFormatError ??=
+      err instanceof BscRpcError
+        ? err
+        : new BscRpcError('format', err instanceof Error ? err.message : 'Invalid BSC block number');
   }
-  const hashHex = obj.hash.slice(2).toLowerCase();
-  if (!isStrictLowerHex(hashHex, 32)) throw new BscRpcError('format', 'Invalid BSC block hash');
-  if (expectedBlockNumber !== undefined && number !== expectedBlockNumber) {
-    throw new BscRpcError('conflict', 'BSC block number mismatch');
+
+  try {
+    timestamp = decodeHexQuantity(obj.timestamp);
+    if (expectedBData && timestamp !== expectedBData.blockTime) {
+      throw new BscRpcError('conflict', 'BSC block timestamp conflicts with expected receipt B');
+    }
+  } catch (err) {
+    if (isBscConflictError(err)) throw err;
+    firstFormatError ??=
+      err instanceof BscRpcError
+        ? err
+        : new BscRpcError('format', err instanceof Error ? err.message : 'Invalid BSC block timestamp');
+  }
+
+  if (typeof obj.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(obj.hash)) {
+    firstFormatError ??= new BscRpcError('format', 'Invalid BSC block hash');
+  } else {
+    const h = obj.hash.slice(2).toLowerCase();
+    if (!isStrictLowerHex(h, 32)) {
+      firstFormatError ??= new BscRpcError('format', 'Invalid BSC block hash');
+    } else {
+      hashHex = h;
+      hashBytes = hexToBytesStrict(h, 32);
+      if (expectedBData && !equalBytes(hashBytes, expectedBData.blockHash)) {
+        throw new BscRpcError('conflict', 'BSC block hash conflicts with expected receipt B');
+      }
+    }
+  }
+
+  if (firstFormatError) {
+    throw firstFormatError;
   }
   return {
-    number,
-    hashHex,
-    hashBytes: hexToBytesStrict(hashHex, 32),
-    timestamp,
+    number: number!,
+    hashHex: hashHex!,
+    hashBytes: hashBytes!,
+    timestamp: timestamp!,
   };
 }
 
@@ -644,18 +688,20 @@ function validatePartialCallResults(
   let token1: string | undefined;
   if (partial.has(16)) {
     check(() => {
-      token0 = decodeAbiAddress(assertNonEmptyCallHex(16, partial.get(16)));
-      if (token0 !== BSC_CONTRACTS.zec && token0 !== BSC_CONTRACTS.wbnb) {
-        throw new BscRpcError('conflict', `Unexpected pair token0: ${token0}`);
+      const addr = decodeAbiAddress(assertNonEmptyCallHex(16, partial.get(16)));
+      if (addr !== BSC_CONTRACTS.zec && addr !== BSC_CONTRACTS.wbnb) {
+        throw new BscRpcError('conflict', `Unexpected pair token0: ${addr}`);
       }
+      token0 = addr;
     });
   }
   if (partial.has(17)) {
     check(() => {
-      token1 = decodeAbiAddress(assertNonEmptyCallHex(17, partial.get(17)));
-      if (token1 !== BSC_CONTRACTS.zec && token1 !== BSC_CONTRACTS.wbnb) {
-        throw new BscRpcError('conflict', `Unexpected pair token1: ${token1}`);
+      const addr = decodeAbiAddress(assertNonEmptyCallHex(17, partial.get(17)));
+      if (addr !== BSC_CONTRACTS.zec && addr !== BSC_CONTRACTS.wbnb) {
+        throw new BscRpcError('conflict', `Unexpected pair token1: ${addr}`);
       }
+      token1 = addr;
     });
   }
   if (token0 !== undefined && token1 !== undefined && token0 === token1) {
@@ -667,11 +713,29 @@ function validatePartialCallResults(
       if (r0 <= 0n || r1 <= 0n) {
         throw new BscRpcError('conflict', 'Zero pair reserve');
       }
-      if (expectedBData && token0 !== undefined && token1 !== undefined) {
-        const rz = token0 === BSC_CONTRACTS.zec ? r0 : r1;
-        const rw = token0 === BSC_CONTRACTS.zec ? r1 : r0;
-        if (rz !== expectedBData.rz || rw !== expectedBData.rw || tp !== expectedBData.tp) {
-          throw new BscRpcError('conflict', 'Pair reserves conflict with expected receipt B');
+      if (expectedBData) {
+        // 4-byte tp is order-independent: compare immediately whenever id 18 succeeds
+        if (tp !== expectedBData.tp) {
+          throw new BscRpcError('conflict', 'Pair reserve timestamp conflicts with expected receipt B');
+        }
+        if (token0 !== undefined) {
+          const rz = token0 === BSC_CONTRACTS.zec ? r0 : r1;
+          const rw = token0 === BSC_CONTRACTS.zec ? r1 : r0;
+          if (rz !== expectedBData.rz || rw !== expectedBData.rw) {
+            throw new BscRpcError('conflict', 'Pair reserves conflict with expected receipt B');
+          }
+        } else if (token1 !== undefined) {
+          const rz = token1 === BSC_CONTRACTS.zec ? r1 : r0;
+          const rw = token1 === BSC_CONTRACTS.zec ? r0 : r1;
+          if (rz !== expectedBData.rz || rw !== expectedBData.rw) {
+            throw new BscRpcError('conflict', 'Pair reserves conflict with expected receipt B');
+          }
+        } else {
+          const matchesDirect = r0 === expectedBData.rz && r1 === expectedBData.rw;
+          const matchesSwapped = r0 === expectedBData.rw && r1 === expectedBData.rz;
+          if (!matchesDirect && !matchesSwapped) {
+            throw new BscRpcError('conflict', 'Pair reserves conflict with expected receipt B');
+          }
         }
       }
     });
@@ -743,20 +807,33 @@ export async function fetchBscAtBlock(
     {
       ...options,
       validatePartialResults: (partial) => {
-        if (partial.has(1)) {
-          const cid = decodeHexQuantity(partial.get(1));
-          if (cid !== BSC_CHAIN_ID) {
-            throw new BscRpcError('conflict', `Wrong BSC chainId: ${cid.toString()}`);
+        let firstFormatError: BscRpcError | null = null;
+        const check = (fn: () => void): void => {
+          try {
+            fn();
+          } catch (err) {
+            if (isBscConflictError(err)) throw err;
+            firstFormatError ??=
+              err instanceof BscRpcError
+                ? err
+                : new BscRpcError('format', err instanceof Error ? err.message : 'Invalid BSC response');
           }
+        };
+        if (partial.has(1)) {
+          check(() => {
+            const cid = decodeHexQuantity(partial.get(1));
+            if (cid !== BSC_CHAIN_ID) {
+              throw new BscRpcError('conflict', `Wrong BSC chainId: ${cid.toString()}`);
+            }
+          });
         }
         if (partial.has(2) && partial.get(2) !== null) {
-          const hdr = parseBlockHeader(partial.get(2), blockNumber);
-          if (
-            expectedBData &&
-            (!equalBytes(hdr.hashBytes, expectedBData.blockHash) || hdr.timestamp !== expectedBData.blockTime)
-          ) {
-            throw new BscRpcError('conflict', 'BSC block header conflicts with expected receipt B');
-          }
+          check(() => {
+            parseBlockHeader(partial.get(2), blockNumber, expectedBData);
+          });
+        }
+        if (firstFormatError) {
+          throw firstFormatError;
         }
       },
     }
@@ -765,13 +842,7 @@ export async function fetchBscAtBlock(
   if (chainId !== BSC_CHAIN_ID) {
     throw new BscRpcError('conflict', `Wrong BSC chainId: ${chainId.toString()}`);
   }
-  const blockBefore = parseBlockHeader(headMap.get(2), blockNumber);
-  if (
-    expectedBData &&
-    (!equalBytes(blockBefore.hashBytes, expectedBData.blockHash) || blockBefore.timestamp !== expectedBData.blockTime)
-  ) {
-    throw new BscRpcError('conflict', 'BSC block header conflicts with expected receipt B');
-  }
+  const blockBefore = parseBlockHeader(headMap.get(2), blockNumber, expectedBData);
 
   // 12 fixed eth_calls split in batches of 3 (proven reliable across dataseed, PublicNode, PancakeSwap RPC)
   const callGroups: Array<Array<{ id: number; to: string; data: string }>> = [
@@ -829,16 +900,16 @@ export async function fetchBscAtBlock(
       ...options,
       validatePartialResults: (partial) => {
         if (partial.has(30) && partial.get(30) !== null) {
-          const hdr = parseBlockHeader(partial.get(30), blockNumber);
-          if (!equalBytes(blockBefore.hashBytes, hdr.hashBytes)) {
+          const hdr = parseBlockHeader(partial.get(30), blockNumber, expectedBData);
+          if (!equalBytes(blockBefore.hashBytes, hdr.hashBytes) || hdr.timestamp !== blockBefore.timestamp) {
             throw new BscRpcError('conflict', 'BSC block hash changed during reads');
           }
         }
       },
     }
   );
-  const blockAfter = parseBlockHeader(postMap.get(30), blockNumber);
-  if (!equalBytes(blockBefore.hashBytes, blockAfter.hashBytes)) {
+  const blockAfter = parseBlockHeader(postMap.get(30), blockNumber, expectedBData);
+  if (!equalBytes(blockBefore.hashBytes, blockAfter.hashBytes) || blockAfter.timestamp !== blockBefore.timestamp) {
     throw new BscRpcError('conflict', 'BSC block hash changed during reads');
   }
 
@@ -923,7 +994,12 @@ export async function fetchBscForIssuance(options?: {
           ...options,
           validatePartialResults: (partial) => {
             if (partial.has(1)) {
-              const cid = decodeHexQuantity(partial.get(1));
+              let cid: bigint;
+              try {
+                cid = decodeHexQuantity(partial.get(1));
+              } catch (err) {
+                throw new BscRpcError('format', err instanceof Error ? err.message : 'Invalid BSC chainId');
+              }
               if (cid !== BSC_CHAIN_ID) {
                 throw new BscRpcError('conflict', `Wrong chainId ${cid}`);
               }

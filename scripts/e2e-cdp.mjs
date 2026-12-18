@@ -3,6 +3,69 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { blake2b } from '@noble/hashes/blake2b';
+
+function makeSyntheticOrchardUa(seedByte) {
+  const raw = new Uint8Array(61);
+  raw[0] = 0x03;
+  raw[1] = 43;
+  raw.fill(seedByte, 2, 45);
+  raw[45] = 0x75; // 'u' HRP padding (16 bytes)
+  const l = 30;
+  const r = 31;
+  const left = raw.slice(0, l);
+  const right = raw.slice(l);
+  const enc = new TextEncoder();
+  const xorInto = (t, m) => {
+    for (let i = 0; i < t.length; i++) t[i] ^= m[i];
+  };
+  const gRound = (i, inp) => {
+    const p = new Uint8Array(16);
+    p.set(enc.encode('UA_F4Jumble_G'), 0);
+    p[13] = i;
+    return blake2b(inp, { dkLen: 64, personalization: p }).subarray(0, r);
+  };
+  const hRound = (i, inp) => {
+    const p = new Uint8Array(16);
+    p.set(enc.encode('UA_F4Jumble_H'), 0);
+    p[13] = i;
+    return blake2b(inp, { dkLen: l, personalization: p });
+  };
+  xorInto(right, gRound(0, left));
+  xorInto(left, hRound(0, right));
+  xorInto(right, gRound(1, left));
+  xorInto(left, hRound(1, right));
+  const jumbled = new Uint8Array(61);
+  jumbled.set(left, 0);
+  jumbled.set(right, l);
+  const words = [];
+  let acc = 0;
+  let bits = 0;
+  for (const b of jumbled) {
+    acc = (acc << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      words.push((acc >>> bits) & 31);
+    }
+  }
+  if (bits > 0) words.push((acc << (5 - bits)) & 31);
+  const charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+  const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  const polymod = (vals) => {
+    let chk = 1;
+    for (const v of vals) {
+      const top = chk >>> 25;
+      chk = ((chk & 0x1ffffff) << 5) ^ v;
+      for (let j = 0; j < 5; j++) if ((top >>> j) & 1) chk ^= gen[j];
+    }
+    return chk >>> 0;
+  };
+  const hrpExp = [0x75 >>> 5, 0, 0x75 & 31];
+  const mod = (polymod(hrpExp.concat(words, [0, 0, 0, 0, 0, 0])) ^ 0x2bc830a3) >>> 0;
+  const csum = Array.from({ length: 6 }, (_, i) => (mod >>> (5 * (5 - i))) & 31);
+  return 'u1' + words.concat(csum).map((w) => charset[w]).join('');
+}
 
 const rootDir = path.resolve(import.meta.dirname, '..');
 const distDir = path.join(rootDir, 'dist');
@@ -405,6 +468,13 @@ async function main() {
     await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Sample receipt ready"', 25000, 'live sample issued');
     await saveShot(cdp, shotsDir, 'desktop-1440-issued.png');
 
+    const sampleDetailLine = await evalJs(cdp, 'document.getElementById("detail-status")?.textContent || ""');
+    const sampleZecMatch = sampleDetailLine.match(/Pool reference of ([0-9.]+) ZEC/);
+    if (!sampleZecMatch) {
+      throw new Error(`Expected live sample pool reference quote, got "${sampleDetailLine}"`);
+    }
+    const liveSampleZec = sampleZecMatch[1];
+
     const refVal = await evalJs(cdp, 'document.getElementById("issued-memo-ref")?.textContent');
     if (!refVal || refVal.length !== 43) {
       throw new Error(`Expected 43-char memo reference, got "${refVal}"`);
@@ -685,6 +755,172 @@ async function main() {
       throw new Error(`P2-3 drop+reset race failed: expected "Check a ZEC receipt", got "${afterDropResetTitle}"`);
     }
     console.log('[PASS] Rapid order check + reset and valid drop + immediate reset stayed clean with 0 uncaught rejections');
+
+    // 8b. P1 new (R3): Pending Noir wallet connect discarded on manual check; late resolve keeps manual quote, 0 stray listeners, and real worker `issue` signing
+    const manualUa = makeSyntheticOrchardUa(0x55);
+    const walletUa = makeSyntheticOrchardUa(0x66);
+    await evalJs(
+      cdp,
+      `(() => {
+        const listeners = new Map();
+        window.__walletTest = {
+          resolveConnect: null,
+          totalListeners: () => [...listeners.values()].reduce((acc, s) => acc + s.size, 0),
+        };
+        window.noirwallet = {
+          isNoirWallet: true,
+          version: '2.1.0',
+          zcash: {
+            request: async ({ method }) => {
+              if (method === 'zcash_getAccounts') return null;
+              if (method === 'zcash_requestAccounts') {
+                return new Promise((resolve) => {
+                  window.__walletTest.resolveConnect = resolve;
+                });
+              }
+              if (method === 'zcash_getAddresses') {
+                return { transparent: 't1x', shielded: ${JSON.stringify(walletUa)} };
+              }
+              throw new Error('Unexpected wallet method ' + method);
+            },
+            on: (ev, fn) => {
+              const set = listeners.get(ev) || new Set();
+              set.add(fn);
+              listeners.set(ev, set);
+            },
+            removeListener: (ev, fn) => {
+              const set = listeners.get(ev);
+              if (set) {
+                set.delete(fn);
+                if (set.size === 0) listeners.delete(ev);
+              }
+            },
+          },
+        };
+      })()`
+    );
+
+    let agreedZecForTest = liveSampleZec;
+    let quoteTitle = '';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await evalJs(cdp, 'document.getElementById("brand-reset").click()');
+      await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Check a ZEC receipt"', 5000, 'wallet race reset');
+      await evalJs(cdp, 'document.getElementById("btn-use-my-order").click()');
+      await waitUntil(cdp, '!!document.getElementById("btn-read-noir")', 5000, 'wallet race order form');
+
+      await evalJs(cdp, 'document.getElementById("btn-read-noir").click()');
+      await waitUntil(cdp, 'window.__walletTest.totalListeners() === 3 && !!window.__walletTest.resolveConnect', 5000, 'pending wallet subscribed');
+
+      await evalJs(
+        cdp,
+        `(() => {
+          const setVal = (id, val) => {
+            const el = document.getElementById(id);
+            el.value = val;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+          setVal('input-order-ua', ${JSON.stringify(manualUa)});
+          setVal('input-order-bsc', '0x1111111111111111111111111111111111111111');
+          setVal('input-order-wbnb', '0.001');
+          setVal('input-order-zec', ${JSON.stringify(agreedZecForTest)});
+          document.getElementById('primary-cta').click();
+        })()`
+      );
+
+      const listenersAfterManualCheck = await evalJs(cdp, 'window.__walletTest.totalListeners()');
+      if (listenersAfterManualCheck !== 0) {
+        throw new Error(`Manual check must detach pending wallet listeners immediately, found ${listenersAfterManualCheck}`);
+      }
+
+      await waitUntil(
+        cdp,
+        'document.getElementById("hero-title")?.textContent?.startsWith("Pool reference of ") || (!document.getElementById("inline-error").hidden && document.getElementById("inline-error").textContent.includes("Pool reference of "))',
+        25000,
+        'manual quote or updated pool reference'
+      );
+
+      quoteTitle = await evalJs(cdp, 'document.getElementById("hero-title")?.textContent || ""');
+      if (quoteTitle.startsWith('Pool reference of ')) break;
+      const errText = await evalJs(cdp, 'document.getElementById("inline-error")?.textContent || ""');
+      const m = errText.match(/Pool reference of ([0-9.]+) ZEC/);
+      if (!m || attempt === 1) {
+        throw new Error(`Expected manual quote screen, got title="${quoteTitle}" err="${errText}"`);
+      }
+      agreedZecForTest = m[1];
+    }
+
+    // Resolve stale pending Noir wallet connect LATE after quote is displayed!
+    await evalJs(
+      cdp,
+      `window.__walletTest.resolveConnect({ transparent: 't1x', shielded: ${JSON.stringify(walletUa)} })`
+    );
+    await new Promise((r) => setTimeout(r, 300));
+
+    const postLateResolve = await evalJs(
+      cdp,
+      `(() => ({
+        title: document.getElementById('hero-title')?.textContent,
+        cta: document.getElementById('primary-cta')?.textContent,
+        workHidden: document.getElementById('work-panel')?.hidden,
+        workText: document.getElementById('work-panel')?.textContent || '',
+        listeners: window.__walletTest.totalListeners(),
+      }))()`
+    );
+    if (
+      postLateResolve.listeners !== 0 ||
+      postLateResolve.title !== quoteTitle ||
+      postLateResolve.cta !== 'Sign request' ||
+      postLateResolve.workHidden ||
+      !postLateResolve.workText.includes(quoteTitle)
+    ) {
+      throw new Error(`Late wallet resolve corrupted manual quote state: ${JSON.stringify(postLateResolve)}`);
+    }
+
+    // Click Sign request -> must actually invoke worker `issue`, show "Request signed", 43-char ref, and Save receipt!
+    await evalJs(cdp, 'document.getElementById("primary-cta").click()');
+    await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Request signed"', 10000, 'manual order signed');
+    const signedOrderCheck = await evalJs(
+      cdp,
+      `(async () => {
+        const origCreate = URL.createObjectURL;
+        let capturedBlob = null;
+        URL.createObjectURL = (blob) => {
+          capturedBlob = blob;
+          return origCreate.call(URL, blob);
+        };
+        try {
+          document.getElementById('primary-cta').click();
+        } finally {
+          URL.createObjectURL = origCreate;
+        }
+        return {
+          cta: document.getElementById('primary-cta')?.textContent,
+          refLen: document.getElementById('issued-memo-ref')?.textContent?.length || 0,
+          listeners: window.__walletTest.totalListeners(),
+          json: capturedBlob ? await capturedBlob.text() : '',
+        };
+      })()`
+    );
+    let parsedOrder = null;
+    try {
+      parsedOrder = signedOrderCheck.json ? JSON.parse(signedOrderCheck.json) : null;
+    } catch {
+      parsedOrder = null;
+    }
+    if (
+      signedOrderCheck.cta !== 'Save receipt' ||
+      signedOrderCheck.refLen !== 43 ||
+      signedOrderCheck.listeners !== 0 ||
+      !parsedOrder ||
+      parsedOrder.mode !== 'order' ||
+      parsedOrder.kind !== 'request' ||
+      typeof parsedOrder.requestSig !== 'string' ||
+      parsedOrder.requestSig.length !== 130
+    ) {
+      throw new Error(`Manual order issue signing check failed: ${JSON.stringify(signedOrderCheck)}`);
+    }
+    await evalJs(cdp, 'delete window.noirwallet; delete window.__walletTest; document.getElementById("brand-reset").click();');
+    console.log('[PASS] R3 P1 late wallet resolve preserved manual quote, left 0 stray listeners, and completed real worker issue signing');
 
     // 9. Verify CF-merged response headers directly for /, /ufvk, /ufvk.html, and worker
     const rootResp = await fetch(origin + '/');
