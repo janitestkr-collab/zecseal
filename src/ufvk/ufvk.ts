@@ -1,5 +1,4 @@
-import { PUBLIC_TEST_UFVK } from '../core/vectors.js';
-import { inspectZip316 } from '../core/zip316.js';
+import { createSyntheticStructuralUfvk, inspectZip316 } from '../core/zip316.js';
 
 const inputEl = document.getElementById('ufvk-input') as HTMLTextAreaElement;
 const inspectBtn = document.getElementById('ufvk-inspect') as HTMLButtonElement;
@@ -17,14 +16,14 @@ function clearAll(): void {
 
 function renderInspection(raw: string): void {
   listEl.replaceChildren();
-  const trimmed = raw.trim();
-  if (!trimmed) {
+  if (raw.length === 0) {
     statusEl.textContent = '';
     statusEl.dataset.tone = '';
     return;
   }
 
-  const res = inspectZip316(trimmed);
+  // Pass raw string directly without trimming so leading/trailing whitespace is strictly rejected
+  const res = inspectZip316(raw);
   if (!res.ok) {
     statusEl.textContent = 'Unsupported address or network.';
     statusEl.dataset.tone = 'fail';
@@ -62,8 +61,9 @@ inspectBtn.addEventListener('click', () => {
 });
 
 vectorBtn.addEventListener('click', () => {
-  inputEl.value = PUBLIC_TEST_UFVK;
-  renderInspection(PUBLIC_TEST_UFVK);
+  const synthetic = createSyntheticStructuralUfvk();
+  inputEl.value = synthetic;
+  renderInspection(synthetic);
 });
 
 clearBtn.addEventListener('click', () => {

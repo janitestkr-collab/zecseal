@@ -187,6 +187,7 @@ body {
   line-height: 27px;
   color: var(--body);
   max-width: 46ch;
+  text-wrap: balance;
 }
 
 .detail-status-line {
@@ -259,6 +260,10 @@ body {
   font-size: 14px;
   line-height: 20px;
   color: var(--body);
+}
+
+.inline-note-spaced {
+  margin-top: 12px;
 }
 
 .inline-error {
@@ -364,6 +369,10 @@ body {
   margin-bottom: 16px;
 }
 
+.field-group-spaced {
+  margin-top: 16px;
+}
+
 .field-label {
   font-size: 14px;
   line-height: 20px;
@@ -465,6 +474,10 @@ body {
   font-size: 15px;
   line-height: 22px;
   color: var(--body);
+}
+
+.scope-text-spaced {
+  margin-top: 14px;
 }
 
 .ufvk-frame {

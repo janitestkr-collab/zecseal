@@ -22,6 +22,7 @@ export type AppScreenId =
   | 'public_disagree'
   | 'single_source'
   | 'historical_unavailable'
+  | 'issuance_unavailable'
   | 'price_unavailable'
   | 'ack_signed'
   | 'ack_matches';
@@ -170,6 +171,13 @@ export const SCREEN_COPY: Record<AppScreenId, ScreenCopy> = {
     description: 'The signature passed. The public records remain unchecked.',
     primaryCta: 'Retry',
     sealState: 'partial',
+  },
+  issuance_unavailable: {
+    title: 'Public records unavailable',
+    description: 'Could not reach both chains. No receipt was issued.',
+    primaryCta: 'Retry',
+    sealState: 'fail',
+    isFailure: true,
   },
   price_unavailable: {
     title: 'Reference unavailable',

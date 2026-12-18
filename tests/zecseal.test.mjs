@@ -15,7 +15,6 @@ import {
   PUBLIC_ORCHARD_UA_SHA256,
   PUBLIC_SAMPLE_BSC_ACCOUNT,
   PUBLIC_SAMPLE_WBNB_WEI,
-  PUBLIC_TEST_UFVK,
   ZCASH_ALLOWED_ORIGINS,
   ackSigningMessage,
   assertAllowedBscOrigin,
@@ -23,6 +22,8 @@ import {
   buildZs1Memo,
   bytesToHex,
   callBscJsonRpcBatch,
+  callZcashGrpcWeb,
+  checkIssuanceFreshness,
   comparePrivateOrderDetails,
   compareSavedReference,
   computeBscQuote,
@@ -30,6 +31,7 @@ import {
   computeM,
   concatBytes,
   convertBits,
+  createSyntheticStructuralUfvk,
   decodeBech32m,
   decodeBlockId,
   decodeCompactBlock,
@@ -59,7 +61,9 @@ import {
   hexToBytesStrict,
   inspectZip302MemoBytes,
   inspectZip316,
+  isBscFreshForIssuance,
   isRequestExpired,
+  isZcashFreshForIssuance,
   issueReceipt,
   padMemoTo512,
   parseGrpcWebChunks,
@@ -82,8 +86,10 @@ import {
   verifyZecSealSignature,
   zcashSignedMessageDigest,
 } from '../.test-dist/core/index.js';
+import { SCREEN_COPY } from '../.test-dist/ui/copy.js';
 import { readShieldedAddressFromNoirWallet } from '../.test-dist/wallet/noir.js';
 import { runLicenseAndBundleAudit } from '../scripts/check-licenses.mjs';
+import { parseCloudflareHeadersFile, resolveCloudflareHeaders } from '../scripts/e2e-cdp.mjs';
 
 // Block any accidental external network calls during offline unit suite T01-T60
 globalThis.fetch = async (url) => {
@@ -281,6 +287,7 @@ test('T02: public vector [5][6] P2PKH+Sapling+Orchard flagged transparent and bl
       wWei: PUBLIC_SAMPLE_WBNB_WEI,
       zData: SYNTH_Z_DATA,
       bData: SYNTH_B_DATA,
+      nowSec: SYNTH_B_DATA.blockTime,
     })
   );
 });
@@ -304,7 +311,8 @@ test('T03: P2SH+Sapling UA blocked as transparent while Sapling-only UA allowed'
 });
 
 test('T04: public UFVK 00/02/03 lengths (65/128/96B) identified with zero key bytes emitted', () => {
-  const info = inspectZip316(PUBLIC_TEST_UFVK);
+  const synthUfvk = createSyntheticStructuralUfvk();
+  const info = inspectZip316(synthUfvk);
   assert.equal(info.ok, true);
   assert.equal(info.container, 'ufvk');
   assert.equal(info.hasTransparent, true);
@@ -522,6 +530,25 @@ test('T18: isolated UFVK inspector clears on reset/close/BFCache with zero messa
   assert.equal(ufvkSrc.includes('postMessage'), false);
   assert.equal(ufvkSrc.includes('localStorage'), false);
   assert.equal(ufvkSrc.includes('fetch('), false);
+  assert.equal(ufvkSrc.includes('.trim('), false);
+
+  const rawHeaders = fs.readFileSync(path.resolve('public/_headers'), 'utf8');
+  const rules = parseCloudflareHeadersFile(rawHeaders);
+  const rootH = resolveCloudflareHeaders(rules, '/');
+  assert.equal(rootH['Content-Security-Policy'].includes("frame-ancestors 'none'"), true);
+  assert.equal(rootH['Content-Security-Policy'].includes(','), false);
+  for (const p of ['/ufvk', '/ufvk.html']) {
+    const h = resolveCloudflareHeaders(rules, p);
+    assert.equal(h['Content-Security-Policy'].includes("frame-ancestors 'self'"), true);
+    assert.equal(h['Content-Security-Policy'].includes("frame-ancestors 'none'"), false);
+    assert.equal(h['Content-Security-Policy'].includes("connect-src 'none'"), true);
+    assert.equal(h['Content-Security-Policy'].includes(','), false);
+    assert.equal(h['Cache-Control'], 'no-store');
+  }
+  const workerH = resolveCloudflareHeaders(rules, '/workers/crypto.worker-abc.js');
+  assert.equal(workerH['Content-Security-Policy'].includes("connect-src 'none'"), true);
+  assert.equal(workerH['Content-Security-Policy'].includes('zjs.zec.rocks'), false);
+  assert.equal(workerH['Content-Security-Policy'].includes(','), false);
 });
 
 // ============================================================================
@@ -654,6 +681,7 @@ test('T29: mutating salt, M, or inserting NUL in memo fails full order re-check'
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const parsed = parseReceiptJsonStrict(issued.receiptJson);
   const uriParsed = parseZip321Uri(issued.paymentUri);
@@ -749,6 +777,7 @@ test('T31: issuing twice produces fresh key/salt/K/M; broken CSPRNG stops issuan
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const b = issueReceipt({
     mode: 'sample',
@@ -757,6 +786,7 @@ test('T31: issuing twice produces fresh key/salt/K/M; broken CSPRNG stops issuan
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   assert.notEqual(a.receipt.pk, b.receipt.pk);
   assert.notEqual(a.saltB64, b.saltB64);
@@ -771,6 +801,7 @@ test('T31: issuing twice produces fresh key/salt/K/M; broken CSPRNG stops issuan
       wWei: PUBLIC_SAMPLE_WBNB_WEI,
       zData: SYNTH_Z_DATA,
       bData: SYNTH_B_DATA,
+      nowSec: SYNTH_B_DATA.blockTime,
       customRng: () => {
         throw new Error('Entropy broken');
       },
@@ -854,6 +885,7 @@ test('T36: flip 1-byte LSB of k -> signature fails (0 network); restore -> origi
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const tampered = tamperReceiptKLastByteLsb(issued.receipt);
   assert.notEqual(tampered.k, issued.receipt.k);
@@ -876,6 +908,7 @@ test('T37: valid receipt re-signed with another key passes local sig but fails s
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const alt = issueReceipt({
     mode: 'sample',
@@ -884,6 +917,7 @@ test('T37: valid receipt re-signed with another key passes local sig but fails s
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const altLocal = verifyReceiptLocal(alt.receiptJson);
   assert.equal(altLocal.ok, true);
@@ -898,6 +932,7 @@ test('T38: missing or abbreviated reference never confirms order match', () => {
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const parsed = parseReceiptJsonStrict(orig.receiptJson);
   assert.equal(compareSavedReference(parsed, '').status, 'missing');
@@ -912,6 +947,7 @@ test('T39: preserving M while swapping UA, amount, BSC account, or w fails detai
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const parsed = parseReceiptJsonStrict(orig.receiptJson);
   assert.equal(
@@ -952,6 +988,7 @@ test('T40: strict JSON parser rejects extra/dup/missing/escaped/BOM/nested/>4KiB
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const r = orig.receipt;
   // Reordered keys pass
@@ -996,6 +1033,7 @@ test('T41: mode/kind tampering and signature swapping rejected; sample ack forbi
     agreedZatoshi: quote.zZatoshi,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
 
   // Flip order -> sample without re-signing
@@ -1034,6 +1072,7 @@ test('T42: ack blocked on mismatch/no-consent/missing-key; request expiry enforc
     agreedZatoshi: quote.zZatoshi,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
 
   assert.equal(isRequestExpired(SYNTH_B_DATA.blockTime, SYNTH_B_DATA.blockTime + 600n), false);
@@ -1085,6 +1124,7 @@ test('T43: synthetic ack vector verifies both signatures; stripping ackSig yield
     agreedZatoshi: quote.zZatoshi,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const acked = signMerchantAcknowledgment({
     requestReceiptJson: live.receiptJson,
@@ -1370,11 +1410,26 @@ test('T55: mid-read reorg, missing trie node, and provider disagreement distingu
   );
 
   const bBytes = serializeB(SYNTH_B_DATA);
+  // Both providers missing historical state -> unavailable with NO fallback suggestion
   const unavail = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
     fetchFn: makeMockBscFetch({ missingTrieNode: true }),
   });
   assert.equal(unavail.status, 'unavailable');
-  assert.equal(unavail.fallbackOrigin, 'https://bsc-dataseed.bnbchain.org');
+  assert.equal('fallbackOrigin' in unavail ? unavail.fallbackOrigin : undefined, undefined);
+
+  // Single provider missing historical state -> single_source with remaining fallback host
+  const singleMissingFetch = async (url, init) => {
+    if (String(url) === 'https://bscrpc.pancakeswap.finance') {
+      return makeMockBscFetch({ missingTrieNode: true })(url, init);
+    }
+    return makeMockBscFetch()(url, init);
+  };
+  const singleUnavail = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: singleMissingFetch,
+  });
+  assert.equal(singleUnavail.status, 'single_source');
+  assert.equal(singleUnavail.origin, 'https://bsc-rpc.publicnode.com');
+  assert.equal(singleUnavail.fallbackOrigin, 'https://bsc-dataseed.bnbchain.org');
 
   // Provider disagreement -> mismatch (never masked by one valid server)
   const disagreeFetch = async (url, init) => {
@@ -1416,6 +1471,7 @@ test('T57: injected external host rejected; receipt verification makes 0 network
     wWei: PUBLIC_SAMPLE_WBNB_WEI,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   // globalThis.fetch throws on any call; verifyReceiptLocal must succeed with 0 calls
   assert.equal(verifyReceiptLocal(issued.receiptJson).ok, true);
@@ -1446,6 +1502,7 @@ test('T58: two distinct private orders share identical public requests and leak 
     agreedZatoshi: quote.zZatoshi,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
   const r2 = issueReceipt({
     mode: 'order',
@@ -1455,6 +1512,7 @@ test('T58: two distinct private orders share identical public requests and leak 
     agreedZatoshi: quote.zZatoshi,
     zData: SYNTH_Z_DATA,
     bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
   });
 
   for (const [json, canaryUa, canaryAcct, canaryMemo] of [
@@ -1536,4 +1594,538 @@ test('T59: Noir Wallet BYO absence, rejection, mixed UA block, account change, a
 test('T60: dependency graph, lockfile, bundle, MIT notices, and Rhea-zero audit', () => {
   const audit = runLicenseAndBundleAudit();
   assert.equal(audit.ok, true, audit.errors.join('; '));
+});
+
+// ============================================================================
+// T61 - T69: Stage-4 G3 R1 Regression Tests (P0-01, P1-1..P1-8, P2-1..P2-6)
+// ============================================================================
+
+test('T61 (P0-01): simultaneous separate memo reference validated first (A-ref+B-details & B-ref+A-details rejected with 0 network calls)', () => {
+  const orderA = issueReceipt({
+    mode: 'sample',
+    ua: PUBLIC_ORCHARD_UA,
+    bscAccount: PUBLIC_SAMPLE_BSC_ACCOUNT,
+    wWei: PUBLIC_SAMPLE_WBNB_WEI,
+    zData: SYNTH_Z_DATA,
+    bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
+  });
+  const orderB = issueReceipt({
+    mode: 'sample',
+    ua: PUBLIC_ORCHARD_UA,
+    bscAccount: PUBLIC_SAMPLE_BSC_ACCOUNT,
+    wWei: PUBLIC_SAMPLE_WBNB_WEI,
+    zData: SYNTH_Z_DATA,
+    bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
+  });
+  const parsedA = parseReceiptJsonStrict(orderA.receiptJson);
+  const parsedB = parseReceiptJsonStrict(orderB.receiptJson);
+
+  // Receipt B + A-ref + B-details -> MUST reject as reference mismatch with 0 network calls
+  const aRefBDetails = comparePrivateOrderDetails(
+    parsedB,
+    orderB.paymentUri,
+    PUBLIC_SAMPLE_BSC_ACCOUNT,
+    PUBLIC_SAMPLE_WBNB_WEI,
+    orderA.mB64
+  );
+  assert.equal(aRefBDetails.ok, false);
+  assert.equal(aRefBDetails.failureKind, 'reference');
+
+  // Receipt B + B-ref + A-details -> MUST reject as details mismatch with 0 network calls
+  const bRefADetails = comparePrivateOrderDetails(
+    parsedB,
+    orderA.paymentUri,
+    PUBLIC_SAMPLE_BSC_ACCOUNT,
+    PUBLIC_SAMPLE_WBNB_WEI,
+    orderB.mB64
+  );
+  assert.equal(bRefADetails.ok, false);
+  assert.equal(bRefADetails.failureKind, 'details');
+
+  // Receipt A + B-ref + A-details -> MUST reject as reference mismatch
+  const bRefADetailsOnA = comparePrivateOrderDetails(
+    parsedA,
+    orderA.paymentUri,
+    PUBLIC_SAMPLE_BSC_ACCOUNT,
+    PUBLIC_SAMPLE_WBNB_WEI,
+    orderB.mB64
+  );
+  assert.equal(bRefADetailsOnA.ok, false);
+  assert.equal(bRefADetailsOnA.failureKind, 'reference');
+
+  // Receipt B + malformed ref + B-details -> MUST reject as reference failure
+  const badRefBDetails = comparePrivateOrderDetails(
+    parsedB,
+    orderB.paymentUri,
+    PUBLIC_SAMPLE_BSC_ACCOUNT,
+    PUBLIC_SAMPLE_WBNB_WEI,
+    'short-ref'
+  );
+  assert.equal(badRefBDetails.ok, false);
+  assert.equal(badRefBDetails.failureKind, 'reference');
+
+  // URI-only path when reference field is empty -> still succeeds
+  const uriOnly = comparePrivateOrderDetails(
+    parsedB,
+    orderB.paymentUri,
+    PUBLIC_SAMPLE_BSC_ACCOUNT,
+    PUBLIC_SAMPLE_WBNB_WEI,
+    ''
+  );
+  assert.equal(uriOnly.ok, true);
+
+  // Matching ref + matching details -> succeeds
+  const bothMatch = comparePrivateOrderDetails(
+    parsedB,
+    orderB.paymentUri,
+    PUBLIC_SAMPLE_BSC_ACCOUNT,
+    PUBLIC_SAMPLE_WBNB_WEI,
+    orderB.mB64
+  );
+  assert.equal(bothMatch.ok, true);
+});
+
+test('T62 (P1-1): ack rejects trailing space/newline before using signing key; allows exact raw & trailing NUL only', () => {
+  const liveUa = makeSyntheticShieldedUa(0x81);
+  const quote = computeBscQuote(SYNTH_B_DATA, PUBLIC_SAMPLE_WBNB_WEI);
+  const live = issueReceipt({
+    mode: 'order',
+    ua: liveUa,
+    bscAccount: '0x5555555555555555555555555555555555555555',
+    wWei: PUBLIC_SAMPLE_WBNB_WEI,
+    agreedZatoshi: quote.zZatoshi,
+    zData: SYNTH_Z_DATA,
+    bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
+  });
+  const keySnapshot = live.ephemeralSecretKey.slice();
+
+  for (const badMemo of [
+    live.memoText + ' ',
+    ' ' + live.memoText,
+    live.memoText + '\n',
+    live.memoText + '\r\n',
+    live.memoText + '\t',
+  ]) {
+    assert.throws(() =>
+      signMerchantAcknowledgment({
+        requestReceiptJson: live.receiptJson,
+        ephemeralSecretKey: live.ephemeralSecretKey,
+        expectedZatoshi: live.zZatoshi,
+        expectedMemoText: live.memoText,
+        walletAmountZec: formatZatoshiToZec(live.zZatoshi),
+        walletMemoText: badMemo,
+        explicitConsent: true,
+      })
+    );
+    // Signing key must not have been used or wiped on mismatch
+    assert.equal(equalBytes(live.ephemeralSecretKey, keySnapshot), true);
+  }
+
+  // Trailing NUL bytes (ZIP-302 padding up to 512B) MUST be accepted
+  const nulPaddedMemo = live.memoText + '\0'.repeat(16);
+  const acked = signMerchantAcknowledgment({
+    requestReceiptJson: live.receiptJson,
+    ephemeralSecretKey: live.ephemeralSecretKey,
+    expectedZatoshi: live.zZatoshi,
+    expectedMemoText: live.memoText,
+    walletAmountZec: formatZatoshiToZec(live.zZatoshi),
+    walletMemoText: nulPaddedMemo,
+    explicitConsent: true,
+  });
+  assert.equal(verifyReceiptLocal(acked.receiptJson).ok, true);
+  assert.equal(live.ephemeralSecretKey.every((b) => b === 0), true);
+});
+
+test('T63 (P1-2 BSC): consistency conflicts return mismatch with 0 fallback; single-host failure preserves actual succeeding host', async () => {
+  const bBytes = serializeB(SYNTH_B_DATA);
+
+  // 1. Single provider returns wrong chainId 97, wrong factory, wrong pair, or reorg -> mismatch with NO fallback
+  for (const conflictOverride of [
+    { chainIdHex: '0x61' },
+    { pairFactory: '0x1111111111111111111111111111111111111111' },
+    { factoryPair: '0x1111111111111111111111111111111111111111' },
+    { reorgOnSecondBlockRead: true },
+  ]) {
+    const conflictHostMockA = makeMockBscFetch(conflictOverride);
+    const healthyHostMockA = makeMockBscFetch();
+    const mockConflict = async (url, init) => {
+      if (String(url) === 'https://bscrpc.pancakeswap.finance') {
+        return conflictHostMockA(url, init);
+      }
+      return healthyHostMockA(url, init);
+    };
+    const histRes = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+      fetchFn: mockConflict,
+    });
+    assert.equal(histRes.status, 'mismatch');
+    assert.equal('fallbackOrigin' in histRes ? histRes.fallbackOrigin : undefined, undefined);
+
+    const conflictHostMockB = makeMockBscFetch(conflictOverride);
+    const healthyHostMockB = makeMockBscFetch();
+    const issueRes = await fetchBscForIssuance({
+      fetchFn: async (url, init) => {
+        if (String(url) === 'https://bsc-rpc.publicnode.com') {
+          return conflictHostMockB(url, init);
+        }
+        return healthyHostMockB(url, init);
+      },
+      nowSec: Number(SYNTH_B_DATA.blockTime),
+    });
+    assert.equal(issueRes.status, 'mismatch');
+  }
+
+  // 2. When PublicNode fails transport/missing trie node and PancakeSwap succeeds, preserve PancakeSwap as origin!
+  const publicNodeFailed = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === 'https://bsc-rpc.publicnode.com') {
+        throw new Error('PublicNode network unreachable');
+      }
+      return makeMockBscFetch()(url, init);
+    },
+  });
+  assert.equal(publicNodeFailed.status, 'single_source');
+  assert.equal(publicNodeFailed.origin, 'https://bscrpc.pancakeswap.finance');
+  assert.equal(publicNodeFailed.fallbackOrigin, 'https://bsc-dataseed.bnbchain.org');
+});
+
+test('T64 (P1-2 Zcash): consistency conflicts on one Zcash host return mismatch (never single_source)', async () => {
+  const rawHash = reverseBytes(SYNTH_Z_DATA.hash);
+  const zBytes = serializeZ(SYNTH_Z_DATA);
+
+  const makeConflictZcashFetch = (badKind) => async (url) => {
+    const isB = String(url).startsWith(ZCASH_ALLOWED_ORIGINS[1]);
+    if (String(url).endsWith('GetLightdInfo')) {
+      const chain = isB && badKind === 'chainName' ? 'test' : 'main';
+      return new Response(makeGrpcResponse(makeProtoFieldBytes(4, new TextEncoder().encode(chain))), {
+        status: 200,
+        headers: { 'content-type': 'application/grpc-web+proto' },
+      });
+    }
+    if (String(url).endsWith('GetLatestBlock')) {
+      return new Response(makeGrpcResponse(makeProtoFieldVarint(1, SYNTH_Z_DATA.height + 2n)), {
+        status: 200,
+        headers: { 'content-type': 'application/grpc-web+proto' },
+      });
+    }
+    if (String(url).endsWith('GetBlock')) {
+      const cb = concatBytes(
+        makeProtoFieldVarint(2, SYNTH_Z_DATA.height),
+        makeProtoFieldBytes(3, rawHash),
+        makeProtoFieldVarint(5, SYNTH_Z_DATA.time)
+      );
+      return new Response(makeGrpcResponse(cb), {
+        status: 200,
+        headers: { 'content-type': 'application/grpc-web+proto' },
+      });
+    }
+    const tsHash = isB && badKind === 'hash' ? 'ff'.repeat(32) : bytesToHex(SYNTH_Z_DATA.hash);
+    const tsNet = isB && badKind === 'treeNet' ? 'test' : 'main';
+    const ts = concatBytes(
+      makeProtoFieldBytes(1, new TextEncoder().encode(tsNet)),
+      makeProtoFieldVarint(2, SYNTH_Z_DATA.height),
+      makeProtoFieldBytes(3, new TextEncoder().encode(tsHash)),
+      makeProtoFieldVarint(4, SYNTH_Z_DATA.time),
+      makeProtoFieldBytes(5, new TextEncoder().encode('aabb')),
+      makeProtoFieldBytes(6, new TextEncoder().encode('ccdd'))
+    );
+    return new Response(makeGrpcResponse(ts), {
+      status: 200,
+      headers: { 'content-type': 'application/grpc-web+proto' },
+    });
+  };
+
+  for (const kind of ['chainName', 'hash', 'treeNet']) {
+    const hist = await verifyZcashHistorical(zBytes, SYNTH_Z_DATA.height, {
+      fetchFn: makeConflictZcashFetch(kind),
+    });
+    assert.equal(hist.status, 'mismatch', `Expected historical mismatch for Zcash ${kind}`);
+
+    const iss = await fetchZcashForIssuance({
+      fetchFn: makeConflictZcashFetch(kind),
+      nowSec: Number(SYNTH_Z_DATA.time) + 10,
+    });
+    assert.equal(iss.status, 'mismatch', `Expected issuance mismatch for Zcash ${kind}`);
+  }
+});
+
+test('T65 (P1-3): inclusive BSC freshness bounds (-120s/+30s held) and pre-sign freshness/expiry check', async () => {
+  const t = SYNTH_B_DATA.blockTime;
+  // Exact boundary checks per §2.2: hold at <= -120s and >= +30s
+  assert.equal(isBscFreshForIssuance(t, t + 120n), false); // diff = -120s -> HOLD
+  assert.equal(isBscFreshForIssuance(t, t + 119n), true);  // diff = -119s -> OK
+  assert.equal(isBscFreshForIssuance(t, t - 30n), false);  // diff = +30s -> HOLD
+  assert.equal(isBscFreshForIssuance(t, t - 29n), true);   // diff = +29s -> OK
+
+  assert.equal(isZcashFreshForIssuance(t, t + 1800n), true);
+  assert.equal(isZcashFreshForIssuance(t, t + 1801n), false);
+  assert.equal(isZcashFreshForIssuance(t, t - 120n), true);
+  assert.equal(isZcashFreshForIssuance(t, t - 121n), false);
+
+  // fetchBscForIssuance must hold at exact -120s and +30s
+  const holdMinus120 = await fetchBscForIssuance({
+    fetchFn: makeMockBscFetch(),
+    nowSec: Number(t + 120n),
+  });
+  assert.equal(holdMinus120.status, 'stale');
+
+  const holdPlus30 = await fetchBscForIssuance({
+    fetchFn: makeMockBscFetch(),
+    nowSec: Number(t - 30n),
+  });
+  assert.equal(holdPlus30.status, 'stale');
+
+  const okInterior = await fetchBscForIssuance({
+    fetchFn: makeMockBscFetch(),
+    nowSec: Number(t + 119n),
+  });
+  assert.equal(okInterior.status, 'ok');
+
+  // issueReceipt rejects stale Z, stale B (including -120s/+30s), expired B (>600s), and stale wall-clock (omitted nowSec)
+  for (const badNow of [t + 120n, t - 30n, t + 601n]) {
+    assert.throws(() =>
+      issueReceipt({
+        mode: 'sample',
+        ua: PUBLIC_ORCHARD_UA,
+        bscAccount: PUBLIC_SAMPLE_BSC_ACCOUNT,
+        wWei: PUBLIC_SAMPLE_WBNB_WEI,
+        zData: SYNTH_Z_DATA,
+        bData: SYNTH_B_DATA,
+        nowSec: badNow,
+      })
+    );
+  }
+  assert.equal(checkIssuanceFreshness(SYNTH_Z_DATA.time, t, t + 120n).ok, false);
+  // Stale Z even when B is fresh
+  assert.throws(() =>
+    issueReceipt({
+      mode: 'sample',
+      ua: PUBLIC_ORCHARD_UA,
+      bscAccount: PUBLIC_SAMPLE_BSC_ACCOUNT,
+      wWei: PUBLIC_SAMPLE_WBNB_WEI,
+      zData: { ...SYNTH_Z_DATA, time: t - 1801n },
+      bData: SYNTH_B_DATA,
+      nowSec: t,
+    })
+  );
+  // Omitting nowSec with old historical SYNTH_B_DATA must reject using real wall clock!
+  assert.throws(() =>
+    issueReceipt({
+      mode: 'sample',
+      ua: PUBLIC_ORCHARD_UA,
+      bscAccount: PUBLIC_SAMPLE_BSC_ACCOUNT,
+      wWei: PUBLIC_SAMPLE_WBNB_WEI,
+      zData: SYNTH_Z_DATA,
+      bData: SYNTH_B_DATA,
+    })
+  );
+});
+
+test('T66 (P1-4 & P2-4): Noir Wallet unsubscribes cleanly, rejects stale async responses & whitespace-padded UAs', async () => {
+  const goodUa = makeSyntheticShieldedUa(0x91);
+  const removedEvents = [];
+  const attached = new Map();
+
+  let resolveAddresses;
+  const delayedWallet = {
+    isNoirWallet: true,
+    zcash: {
+      getAccounts: async () => ({ transparent: 't1x', shielded: goodUa, accounts: [] }),
+      connect: async () => ({ transparent: 't1x', shielded: goodUa, accounts: [] }),
+      getAddresses: () => new Promise((resolve) => { resolveAddresses = resolve; }),
+      on: (ev, fn) => attached.set(ev, fn),
+      removeListener: (ev, fn) => {
+        if (attached.get(ev) === fn) {
+          attached.delete(ev);
+          removedEvents.push(ev);
+        }
+      },
+    },
+  };
+
+  let invalidateCount = 0;
+  const pending = readShieldedAddressFromNoirWallet({
+    getWallet: () => delayedWallet,
+    onInvalidate: () => { invalidateCount++; },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  // Fire networkChanged while getAddresses is still pending!
+  attached.get('networkChanged')?.();
+  resolveAddresses({ transparent: 't1x', shielded: goodUa });
+  const staleRes = await pending;
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.code, 'REJECTED');
+  assert.equal(invalidateCount, 1);
+  assert.deepEqual(removedEvents.sort(), ['accountsChanged', 'disconnect', 'networkChanged']);
+
+  // Whitespace-padded mixed UA must fail syntax as UNSUPPORTED_ADDRESS (NOT BLOCKED_TRANSPARENT!)
+  const paddedMixed = await readShieldedAddressFromNoirWallet({
+    getWallet: () => ({
+      isNoirWallet: true,
+      zcash: {
+        getAccounts: async () => ({ transparent: 't1x', shielded: ' ' + PUBLIC_MIXED_UA, accounts: [] }),
+        connect: async () => ({ transparent: 't1x', shielded: ' ' + PUBLIC_MIXED_UA, accounts: [] }),
+        getAddresses: async () => ({ transparent: 't1x', shielded: ' ' + PUBLIC_MIXED_UA }),
+        on: () => {},
+        removeListener: () => {},
+      },
+    }),
+  });
+  assert.equal(paddedMixed.ok, false);
+  assert.equal(paddedMixed.code, 'UNSUPPORTED_ADDRESS');
+});
+
+test('T67 (P1-5, P1-6, P1-7): built dist/_headers CF merging, dist notices/LICENSE, and zero hardcoded UFVK vectors', () => {
+  const wrangler = fs.readFileSync(path.resolve('wrangler.jsonc'), 'utf8');
+  assert.equal(wrangler.includes('"html_handling"'), true);
+
+  if (fs.existsSync(path.resolve('dist/_headers'))) {
+    const distHeaders = fs.readFileSync(path.resolve('dist/_headers'), 'utf8');
+    const rules = parseCloudflareHeadersFile(distHeaders);
+    const ufvkH = resolveCloudflareHeaders(rules, '/ufvk');
+    const ufvkHtmlH = resolveCloudflareHeaders(rules, '/ufvk.html');
+    assert.equal(ufvkH['Content-Security-Policy'], ufvkHtmlH['Content-Security-Policy']);
+    assert.equal(ufvkH['Content-Security-Policy'].includes('sha256-'), true);
+    assert.equal(ufvkH['Content-Security-Policy'].includes("frame-ancestors 'self'"), true);
+    assert.equal(ufvkH['Content-Security-Policy'].includes("frame-ancestors 'none'"), false);
+    assert.equal(fs.existsSync(path.resolve('dist/LICENSE')), true);
+    assert.equal(fs.existsSync(path.resolve('dist/THIRD-PARTY-NOTICES.md')), true);
+  }
+
+  // Deterministic synthetic structural UFVK has zero hardcoded literals in src
+  const s1 = createSyntheticStructuralUfvk();
+  const s2 = createSyntheticStructuralUfvk();
+  assert.equal(s1, s2);
+  const vectorsSrc = fs.readFileSync(path.resolve('src/core/vectors.ts'), 'utf8');
+  assert.equal(vectorsSrc.includes('PUBLIC_TEST_UFVK'), false);
+  assert.equal(/uview1[a-z0-9]{40,}/i.test(vectorsSrc), false);
+});
+
+test('T68 (P1-8, P2-1, P2-2, P2-3, P2-6): issuance_unavailable copy, BOM Uint8Array reject, zero inline styles, wipe ack & cancel guard', () => {
+  assert.equal(SCREEN_COPY.issuance_unavailable.description.includes('No receipt was issued'), true);
+  assert.equal(SCREEN_COPY.issuance_unavailable.description.includes('signature passed'), false);
+  assert.equal(
+    SCREEN_COPY.historical_unavailable.description,
+    'The signature passed. The public records remain unchecked.'
+  );
+
+  // Raw Uint8Array with UTF-8 BOM prepended to a valid signed receipt MUST be rejected
+  const valid = issueReceipt({
+    mode: 'sample',
+    ua: PUBLIC_ORCHARD_UA,
+    bscAccount: PUBLIC_SAMPLE_BSC_ACCOUNT,
+    wWei: PUBLIC_SAMPLE_WBNB_WEI,
+    zData: SYNTH_Z_DATA,
+    bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
+  });
+  const bodyBytes = new TextEncoder().encode(valid.receiptJson);
+  const bomBytes = concatBytes(new Uint8Array([0xef, 0xbb, 0xbf]), bodyBytes);
+  assert.equal(verifyReceiptLocal(bodyBytes).ok, true);
+  assert.equal(verifyReceiptLocal(bomBytes).ok, false);
+
+  const appSrc = fs.readFileSync(path.resolve('src/ui/app.ts'), 'utf8');
+  assert.equal(/style\s*:/.test(appSrc), false);
+  assert.equal(appSrc.includes('file.text()'), false);
+  assert.equal(appSrc.includes('file.arrayBuffer()'), true);
+  assert.equal(appSrc.includes('WorkerCancelledError'), true);
+  assert.equal(appSrc.includes('WORKER_WIPE_ACK_TIMEOUT_MS'), true);
+  assert.equal(appSrc.includes('clearSensitiveDomImmediate'), true);
+
+  const cssSrc = fs.readFileSync(path.resolve('src/ui/styles.css'), 'utf8');
+  assert.equal(cssSrc.includes('text-wrap: balance;'), true);
+});
+
+test('T69 (P2-5): strict application/grpc-web+proto Content-Type & retry ONLY transient transport failures (not format errors)', async () => {
+  const payload = makeProtoFieldBytes(4, new TextEncoder().encode('main'));
+  const validBody = makeGrpcResponse(payload);
+
+  // 1. Wrong gRPC-Web media types rejected on FIRST attempt (0 retries!)
+  for (const badCt of [
+    'application/grpc-web-text',
+    'application/grpc-web-text+proto',
+    'application/grpc-web+json',
+    'application/grpc-web',
+    'text/plain',
+  ]) {
+    let calls = 0;
+    await assert.rejects(() =>
+      callZcashGrpcWeb(ZCASH_ALLOWED_ORIGINS[0], 'GetLightdInfo', encodeEmptyRequest(), {
+        fetchFn: async () => {
+          calls++;
+          return new Response(validBody, { status: 200, headers: { 'content-type': badCt } });
+        },
+      })
+    );
+    assert.equal(calls, 1, `Format error (${badCt}) must NOT be retried`);
+  }
+
+  // 2. Transient HTTP 503 on Zcash retried ONCE and succeeds
+  let zCalls = 0;
+  const zOk = await callZcashGrpcWeb(ZCASH_ALLOWED_ORIGINS[0], 'GetLightdInfo', encodeEmptyRequest(), {
+    fetchFn: async () => {
+      zCalls++;
+      if (zCalls === 1) return new Response('unavailable', { status: 503 });
+      return new Response(validBody, {
+        status: 200,
+        headers: { 'content-type': 'application/grpc-web+proto' },
+      });
+    },
+  });
+  assert.equal(zCalls, 2);
+  assert.equal(equalBytes(zOk, payload), true);
+
+  // 3. BSC format error (duplicate id / bad JSON) NOT retried; transient 503 retried once
+  let bBadCalls = 0;
+  await assert.rejects(() =>
+    callBscJsonRpcBatch(
+      BSC_ALLOWED_ORIGINS[0],
+      [{ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }],
+      {
+        fetchFn: async () => {
+          bBadCalls++;
+          return new Response('not-json', { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+      }
+    )
+  );
+  assert.equal(bBadCalls, 1, 'BSC JSON format error must NOT be retried');
+
+  let bTrieCalls = 0;
+  await assert.rejects(() =>
+    callBscJsonRpcBatch(
+      BSC_ALLOWED_ORIGINS[0],
+      [{ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [] }],
+      {
+        fetchFn: async () => {
+          bTrieCalls++;
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'missing trie node' } }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      }
+    )
+  );
+  assert.equal(bTrieCalls, 1, 'BSC missing trie node must NOT be retried');
+
+  let bTransientCalls = 0;
+  const bOk = await callBscJsonRpcBatch(
+    BSC_ALLOWED_ORIGINS[0],
+    [{ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }],
+    {
+      fetchFn: async () => {
+        bTransientCalls++;
+        if (bTransientCalls === 1) return new Response('retry', { status: 503 });
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x38' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    }
+  );
+  assert.equal(bTransientCalls, 2);
+  assert.equal(bOk.get(1), '0x38');
 });

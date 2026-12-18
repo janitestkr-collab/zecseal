@@ -7,12 +7,16 @@ export interface NoirReadOnlyResult {
   inspection?: Zip316InspectResult;
   message?: string;
   code?: 'UNAVAILABLE' | 'REJECTED' | 'BLOCKED_TRANSPARENT' | 'UNSUPPORTED_ADDRESS';
+  unsubscribe?: () => void;
 }
 
 export interface NoirReadOnlyHooks {
   onInvalidate?: () => void;
   getWallet?: () => NoirWalletProvider | null;
+  isStale?: () => boolean;
 }
+
+const WALLET_INVALIDATE_EVENTS = ['accountsChanged', 'disconnect', 'networkChanged'] as const;
 
 /**
  * Optional read-only shielded address import via @noir-wallet/sdk's getNoirWallet().
@@ -33,24 +37,87 @@ export async function readShieldedAddressFromNoirWallet(
     };
   }
 
+  let unsubscribed = false;
+  let invalidated = false;
+  let attachedHandler: (() => void) | null = null;
+
+  const unsubscribe = (): void => {
+    if (unsubscribed) return;
+    unsubscribed = true;
+    if (!attachedHandler) return;
+    const zcashAny = wallet.zcash as unknown as {
+      removeListener?: (event: string, handler: (...args: unknown[]) => void) => void;
+      off?: (event: string, handler: (...args: unknown[]) => void) => void;
+    };
+    for (const ev of WALLET_INVALIDATE_EVENTS) {
+      try {
+        if (typeof zcashAny.removeListener === 'function') {
+          zcashAny.removeListener(ev, attachedHandler);
+        } else if (typeof zcashAny.off === 'function') {
+          zcashAny.off(ev, attachedHandler);
+        }
+      } catch {
+        // ignore listener cleanup errors from external extensions
+      }
+    }
+    attachedHandler = null;
+  };
+
+  const invalidate = (): void => {
+    if (invalidated) return;
+    invalidated = true;
+    unsubscribe();
+    hooks?.onInvalidate?.();
+  };
+
+  const isStaleNow = (): boolean => invalidated || Boolean(hooks?.isStale?.());
+
   try {
-    // Subscribe to account/network/disconnect changes so private form state wipes immediately
+    // Subscribe to account/network/disconnect changes so private form & worker state wipe immediately
     if (hooks?.onInvalidate && typeof wallet.zcash.on === 'function') {
-      const invalidate = () => hooks.onInvalidate?.();
-      wallet.zcash.on('accountsChanged', invalidate);
-      wallet.zcash.on('disconnect', invalidate);
-      wallet.zcash.on('networkChanged', invalidate);
+      attachedHandler = invalidate;
+      for (const ev of WALLET_INVALIDATE_EVENTS) {
+        wallet.zcash.on(ev, invalidate);
+      }
     }
 
     const existing = await wallet.zcash.getAccounts();
+    if (isStaleNow()) {
+      unsubscribe();
+      return {
+        ok: false,
+        code: 'REJECTED',
+        message: 'Wallet unavailable. Enter a shielded address manually.',
+      };
+    }
+
     if (!existing) {
       await wallet.zcash.connect();
+      if (isStaleNow()) {
+        unsubscribe();
+        return {
+          ok: false,
+          code: 'REJECTED',
+          message: 'Wallet unavailable. Enter a shielded address manually.',
+        };
+      }
     }
 
     const addrObj = await wallet.zcash.getAddresses();
-    const shieldedRaw = typeof addrObj?.shielded === 'string' ? addrObj.shielded.trim() : '';
+    if (isStaleNow()) {
+      unsubscribe();
+      return {
+        ok: false,
+        code: 'REJECTED',
+        message: 'Wallet unavailable. Enter a shielded address manually.',
+      };
+    }
+
+    // Pass raw shielded address directly without trimming so leading/trailing whitespace is strictly rejected
+    const shieldedRaw = typeof addrObj?.shielded === 'string' ? addrObj.shielded : '';
     // Explicitly ignore transparent and any extra fields
     if (!shieldedRaw) {
+      unsubscribe();
       return {
         ok: false,
         code: 'UNSUPPORTED_ADDRESS',
@@ -60,6 +127,7 @@ export async function readShieldedAddressFromNoirWallet(
 
     const inspection = inspectZip316(shieldedRaw);
     if (!inspection.ok) {
+      unsubscribe();
       return {
         ok: false,
         code: 'UNSUPPORTED_ADDRESS',
@@ -68,6 +136,7 @@ export async function readShieldedAddressFromNoirWallet(
       };
     }
     if (inspection.blockReason === 'TRANSPARENT_RECEIVER') {
+      unsubscribe();
       return {
         ok: false,
         code: 'BLOCKED_TRANSPARENT',
@@ -76,6 +145,7 @@ export async function readShieldedAddressFromNoirWallet(
       };
     }
     if (!inspection.canIssueMainnetUa) {
+      unsubscribe();
       return {
         ok: false,
         code: 'UNSUPPORTED_ADDRESS',
@@ -88,9 +158,14 @@ export async function readShieldedAddressFromNoirWallet(
       ok: true,
       address: inspection.normalized,
       inspection,
+      unsubscribe,
     };
   } catch {
-    hooks?.onInvalidate?.();
+    if (!invalidated) {
+      invalidate();
+    } else {
+      unsubscribe();
+    }
     return {
       ok: false,
       code: 'REJECTED',

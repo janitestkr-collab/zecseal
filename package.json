@@ -13,6 +13,7 @@
     "test": "tsc -p tsconfig.test.json && node --test tests/zecseal.test.mjs",
     "smoke:live": "tsc -p tsconfig.test.json && node scripts/smoke-live.mjs",
     "e2e": "node scripts/e2e-cdp.mjs",
+    "e2e:cdp": "node scripts/e2e-cdp.mjs",
     "audit:licenses": "node scripts/check-licenses.mjs"
   },
   "dependencies": {

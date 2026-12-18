@@ -30,6 +30,28 @@ export type ZcashRpcMethod = 'GetLightdInfo' | 'GetLatestBlock' | 'GetBlock' | '
 const RPC_BASE_PATH = '/cash.z.wallet.sdk.rpc.CompactTxStreamer/';
 const RPC_TIMEOUT_MS = 6000;
 
+export type ZcashRpcErrorCategory = 'transport' | 'unavailable' | 'format' | 'conflict';
+
+export class ZcashRpcError extends Error {
+  readonly category: ZcashRpcErrorCategory;
+  constructor(category: ZcashRpcErrorCategory, message: string) {
+    super(message);
+    this.name = 'ZcashRpcError';
+    this.category = category;
+  }
+}
+
+export function isZcashConflictError(err: unknown): err is ZcashRpcError {
+  return err instanceof ZcashRpcError && err.category === 'conflict';
+}
+
+/**
+ * §2.1 Zcash issuance freshness window: past <= 30 min (1800s), future <= 120s.
+ */
+export function isZcashFreshForIssuance(zTime: bigint, nowSec: bigint): boolean {
+  return zTime >= nowSec - 1800n && zTime <= nowSec + 120n;
+}
+
 export function assertAllowedZcashOrigin(origin: string): ZcashAllowedOrigin {
   if (!ALLOWED_SET.has(origin)) {
     throw new Error(`Disallowed Zcash RPC origin: ${origin}`);
@@ -104,7 +126,7 @@ export interface GrpcWebResponseFrames {
 
 function parseTrailers(trailerBytes: Uint8Array): { trailers: Map<string, string>; grpcStatus: number } {
   if (trailerBytes.length > ZCASH_STREAM_LIMITS.trailer) {
-    throw new Error('gRPC-Web trailer exceeds 8 KiB limit');
+    throw new ZcashRpcError('format', 'gRPC-Web trailer exceeds 8 KiB limit');
   }
   const text = bytesToUtf8Strict(trailerBytes);
   const lines = text.split(/\r?\n/);
@@ -116,14 +138,14 @@ function parseTrailers(trailerBytes: Uint8Array): { trailers: Map<string, string
     if (rawLine.length === 0) continue;
     const colon = rawLine.indexOf(':');
     if (colon <= 0) {
-      throw new Error('Malformed gRPC-Web trailer line');
+      throw new ZcashRpcError('format', 'Malformed gRPC-Web trailer line');
     }
     const key = rawLine.slice(0, colon).trim().toLowerCase();
     const val = rawLine.slice(colon + 1).trim();
     if (key === 'grpc-status') {
       statusCount++;
       if (!/^[0-9]+$/.test(val)) {
-        throw new Error('Invalid grpc-status value');
+        throw new ZcashRpcError('format', 'Invalid grpc-status value');
       }
       grpcStatus = Number(val);
     }
@@ -131,7 +153,7 @@ function parseTrailers(trailerBytes: Uint8Array): { trailers: Map<string, string
   }
 
   if (statusCount !== 1) {
-    throw new Error(`Expected exactly one grpc-status trailer, got ${statusCount}`);
+    throw new ZcashRpcError('format', `Expected exactly one grpc-status trailer, got ${statusCount}`);
   }
   return { trailers, grpcStatus };
 }
@@ -148,7 +170,7 @@ export function parseGrpcWebChunks(
   for (const chunk of chunks) {
     total += chunk.length;
     if (total > maxTotalBytes) {
-      throw new Error(`gRPC-Web stream exceeded ${maxTotalBytes} byte limit`);
+      throw new ZcashRpcError('format', `gRPC-Web stream exceeded ${maxTotalBytes} byte limit`);
     }
     collected.push(chunk);
   }
@@ -165,45 +187,45 @@ export function parseGrpcWebChunks(
 
   while (offset < buf.length) {
     if (trailerFrame !== null) {
-      throw new Error('Trailing data after gRPC-Web trailer frame');
+      throw new ZcashRpcError('format', 'Trailing data after gRPC-Web trailer frame');
     }
     if (offset + 5 > buf.length) {
-      throw new Error('Truncated gRPC-Web frame header');
+      throw new ZcashRpcError('format', 'Truncated gRPC-Web frame header');
     }
     const flag = buf[offset]!;
     const frameLen = new DataView(buf.buffer, buf.byteOffset + offset + 1, 4).getUint32(0, false);
     offset += 5;
     if (offset + frameLen > buf.length) {
-      throw new Error('Truncated gRPC-Web frame payload');
+      throw new ZcashRpcError('format', 'Truncated gRPC-Web frame payload');
     }
     if ((flag & 0x01) !== 0) {
-      throw new Error('Compressed gRPC-Web frames are rejected');
+      throw new ZcashRpcError('format', 'Compressed gRPC-Web frames are rejected');
     }
     const slice = buf.subarray(offset, offset + frameLen);
     offset += frameLen;
 
     if (flag === 0x00) {
       if (dataFrame !== null) {
-        throw new Error('Multiple gRPC-Web data frames are not allowed');
+        throw new ZcashRpcError('format', 'Multiple gRPC-Web data frames are not allowed');
       }
       dataFrame = slice;
     } else if (flag === 0x80) {
       trailerFrame = slice;
     } else {
-      throw new Error(`Unsupported gRPC-Web frame flag 0x${flag.toString(16)}`);
+      throw new ZcashRpcError('format', `Unsupported gRPC-Web frame flag 0x${flag.toString(16)}`);
     }
   }
 
   if (dataFrame === null) {
-    throw new Error('Missing gRPC-Web data frame');
+    throw new ZcashRpcError('format', 'Missing gRPC-Web data frame');
   }
   if (trailerFrame === null) {
-    throw new Error('Missing gRPC-Web trailer frame');
+    throw new ZcashRpcError('format', 'Missing gRPC-Web trailer frame');
   }
 
   const { trailers, grpcStatus } = parseTrailers(trailerFrame);
   if (grpcStatus !== 0) {
-    throw new Error(`gRPC-Web returned non-zero grpc-status ${grpcStatus}`);
+    throw new ZcashRpcError('unavailable', `gRPC-Web returned non-zero grpc-status ${grpcStatus}`);
   }
   return { data: dataFrame, trailers, grpcStatus };
 }
@@ -447,29 +469,45 @@ async function postGrpcWebOnce(
   }
 
   try {
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/grpc-web+proto',
-        'x-grpc-web': '1',
-      },
-      body: body as unknown as BodyInit,
-      credentials: 'omit',
-      redirect: 'error',
-      cache: 'no-store',
-      signal: controller.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/grpc-web+proto',
+          'x-grpc-web': '1',
+        },
+        body: body as unknown as BodyInit,
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw new ZcashRpcError(
+        'transport',
+        err instanceof Error ? err.message : `Zcash RPC ${method} network error`
+      );
+    }
 
     if (res.status !== 200) {
-      throw new Error(`Zcash RPC ${method} HTTP ${res.status}`);
+      const isTransient = res.status === 408 || res.status === 429 || (res.status >= 500 && res.status <= 599);
+      throw new ZcashRpcError(
+        isTransient ? 'transport' : 'format',
+        `Zcash RPC ${method} HTTP ${res.status}`
+      );
     }
     const headerGrpcStatus = res.headers.get('grpc-status');
     if (headerGrpcStatus !== null && headerGrpcStatus.trim() !== '0') {
-      throw new Error(`Zcash RPC ${method} header grpc-status ${headerGrpcStatus}`);
+      throw new ZcashRpcError(
+        'unavailable',
+        `Zcash RPC ${method} header grpc-status ${headerGrpcStatus}`
+      );
     }
-    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-    if (!contentType.startsWith('application/grpc-web')) {
-      throw new Error(`Unexpected gRPC-Web content-type: ${contentType}`);
+    const rawContentType = res.headers.get('content-type') ?? '';
+    const mediaType = rawContentType.split(';', 1)[0]!.trim().toLowerCase();
+    if (mediaType !== 'application/grpc-web+proto') {
+      throw new ZcashRpcError('format', `Unexpected gRPC-Web content-type: ${rawContentType}`);
     }
 
     const limit = ZCASH_STREAM_LIMITS[method];
@@ -478,21 +516,38 @@ async function postGrpcWebOnce(
       const reader = res.body.getReader();
       let total = 0;
       while (true) {
-        const { done, value } = await reader.read();
+        let readRes: ReadableStreamReadResult<Uint8Array>;
+        try {
+          readRes = await reader.read();
+        } catch (err) {
+          throw new ZcashRpcError(
+            'transport',
+            err instanceof Error ? err.message : `Zcash RPC ${method} stream read error`
+          );
+        }
+        const { done, value } = readRes;
         if (done) break;
         if (value) {
           total += value.length;
           if (total > limit) {
             await reader.cancel();
-            throw new Error(`Zcash RPC ${method} exceeded ${limit} byte stream cap`);
+            throw new ZcashRpcError('format', `Zcash RPC ${method} exceeded ${limit} byte stream cap`);
           }
           chunks.push(value);
         }
       }
     } else {
-      const arr = new Uint8Array(await res.arrayBuffer());
+      let arr: Uint8Array;
+      try {
+        arr = new Uint8Array(await res.arrayBuffer());
+      } catch (err) {
+        throw new ZcashRpcError(
+          'transport',
+          err instanceof Error ? err.message : `Zcash RPC ${method} body read error`
+        );
+      }
       if (arr.length > limit) {
-        throw new Error(`Zcash RPC ${method} exceeded ${limit} byte stream cap`);
+        throw new ZcashRpcError('format', `Zcash RPC ${method} exceeded ${limit} byte stream cap`);
       }
       chunks.push(arr);
     }
@@ -514,15 +569,19 @@ export async function callZcashGrpcWeb(
   const fetchFn = options?.fetchFn ?? globalThis.fetch;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (options?.signal?.aborted) throw new Error('Request aborted');
+    if (options?.signal?.aborted) throw new ZcashRpcError('transport', 'Request aborted');
     try {
       return await postGrpcWebOnce(safeOrigin, method, body, fetchFn, options?.signal);
     } catch (err) {
       lastErr = err;
       if (options?.signal?.aborted) throw err;
+      const isTransientTransport = err instanceof ZcashRpcError && err.category === 'transport';
+      if (!isTransientTransport) {
+        throw err;
+      }
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error('Zcash RPC call failed');
+  throw lastErr instanceof Error ? lastErr : new ZcashRpcError('transport', 'Zcash RPC call failed');
 }
 
 export interface ZcashProviderObservation {
@@ -543,7 +602,7 @@ export async function fetchZcashAtHeight(
   const infoRaw = await callZcashGrpcWeb(origin, 'GetLightdInfo', encodeEmptyRequest(), options);
   const info = decodeLightdInfo(infoRaw);
   if (info.chainName !== 'main') {
-    throw new Error(`Unexpected Zcash chainName "${info.chainName}"`);
+    throw new ZcashRpcError('conflict', `Unexpected Zcash chainName "${info.chainName}"`);
   }
 
   const req = encodeBlockIdRequest(targetHeight);
@@ -556,19 +615,19 @@ export async function fetchZcashAtHeight(
   const tree = decodeTreeState(treeRaw);
 
   if (tree.network !== 'main') {
-    throw new Error(`Unexpected TreeState.network "${tree.network}"`);
+    throw new ZcashRpcError('conflict', `Unexpected TreeState.network "${tree.network}"`);
   }
   if (block.height !== targetHeight || tree.height !== targetHeight) {
-    throw new Error('Zcash height mismatch between request, block, and tree');
+    throw new ZcashRpcError('conflict', 'Zcash height mismatch between request, block, and tree');
   }
   if (block.time !== tree.time) {
-    throw new Error('Zcash timestamp mismatch between CompactBlock and TreeState');
+    throw new ZcashRpcError('conflict', 'Zcash timestamp mismatch between CompactBlock and TreeState');
   }
   if (block.displayHashHex !== tree.hashHex) {
-    throw new Error('Reversed CompactBlock.hash does not match TreeState.hash');
+    throw new ZcashRpcError('conflict', 'Reversed CompactBlock.hash does not match TreeState.hash');
   }
   if (options?.expectedLatestHash && !equalBytes(options.expectedLatestHash, block.rawHash)) {
-    throw new Error('Latest block hash does not match CompactBlock.hash');
+    throw new ZcashRpcError('conflict', 'Latest block hash does not match CompactBlock.hash');
   }
 
   const displayHashBytes = reverseBytes(block.rawHash);
@@ -589,6 +648,7 @@ export async function fetchZcashAtHeight(
 export type ZcashConsensusOutcome =
   | { status: 'ok'; zData: ZPublicData; zBytes: Uint8Array; origins: ZcashAllowedOrigin[] }
   | { status: 'mismatch'; reason: string }
+  | { status: 'stale'; reason: string }
   | { status: 'single_source'; origin: ZcashAllowedOrigin; zData: ZPublicData; zBytes: Uint8Array; reason: string }
   | { status: 'unavailable'; reason: string };
 
@@ -608,12 +668,20 @@ export async function fetchZcashForIssuance(options?: {
     origins.map(async (origin) => {
       const infoRaw = await callZcashGrpcWeb(origin, 'GetLightdInfo', encodeEmptyRequest(), options);
       const info = decodeLightdInfo(infoRaw);
-      if (info.chainName !== 'main') throw new Error(`Wrong chainName: ${info.chainName}`);
+      if (info.chainName !== 'main') {
+        throw new ZcashRpcError('conflict', `Wrong chainName: ${info.chainName}`);
+      }
       const latestRaw = await callZcashGrpcWeb(origin, 'GetLatestBlock', encodeEmptyRequest(), options);
       const latest = decodeBlockId(latestRaw);
       return { origin, latest };
     })
   );
+
+  for (const r of tipResults) {
+    if (r.status === 'rejected' && isZcashConflictError(r.reason)) {
+      return { status: 'mismatch', reason: r.reason.message };
+    }
+  }
 
   const okTips = tipResults
     .filter((r): r is PromiseFulfilledResult<{ origin: ZcashAllowedOrigin; latest: { height: bigint; hash: Uint8Array | null } }> => r.status === 'fulfilled')
@@ -635,6 +703,9 @@ export async function fetchZcashForIssuance(options?: {
         reason: 'Only one Zcash provider responded',
       };
     } catch (err) {
+      if (isZcashConflictError(err)) {
+        return { status: 'mismatch', reason: err.message };
+      }
       return {
         status: 'unavailable',
         reason: err instanceof Error ? err.message : 'Zcash single provider read failed',
@@ -666,6 +737,12 @@ export async function fetchZcashForIssuance(options?: {
     )
   );
 
+  for (const r of obsResults) {
+    if (r.status === 'rejected' && isZcashConflictError(r.reason)) {
+      return { status: 'mismatch', reason: r.reason.message };
+    }
+  }
+
   const okObs = obsResults
     .filter((r): r is PromiseFulfilledResult<ZcashProviderObservation> => r.status === 'fulfilled')
     .map((r) => r.value);
@@ -689,9 +766,8 @@ export async function fetchZcashForIssuance(options?: {
     return { status: 'mismatch', reason: 'Zcash providers disagreed on block or tree state' };
   }
 
-  // Issuance freshness window: past <= 30 min (1800s), future <= 120s
-  if (obsA.zData.time < nowSec - 1800n || obsA.zData.time > nowSec + 120n) {
-    return { status: 'mismatch', reason: 'Zcash block timestamp is outside issuance freshness window' };
+  if (!isZcashFreshForIssuance(obsA.zData.time, nowSec)) {
+    return { status: 'stale', reason: 'Zcash block timestamp is outside issuance freshness window' };
   }
 
   return {
@@ -714,6 +790,12 @@ export async function verifyZcashHistorical(
   const obsResults = await Promise.allSettled(
     ZCASH_ALLOWED_ORIGINS.map((origin) => fetchZcashAtHeight(origin, targetHeight, options))
   );
+
+  for (const r of obsResults) {
+    if (r.status === 'rejected' && isZcashConflictError(r.reason)) {
+      return { status: 'mismatch', reason: r.reason.message };
+    }
+  }
 
   const okObs = obsResults
     .filter((r): r is PromiseFulfilledResult<ZcashProviderObservation> => r.status === 'fulfilled')

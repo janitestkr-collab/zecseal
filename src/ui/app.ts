@@ -17,6 +17,7 @@ import {
   PUBLIC_SAMPLE_BSC_ACCOUNT,
   PUBLIC_SAMPLE_WBNB_WEI,
 } from '../core/vectors.js';
+import { checkIssuanceFreshness } from '../core/verify.js';
 import { fetchZcashForIssuance, verifyZcashHistorical } from '../core/zcash-rpc.js';
 import { formatZatoshiToZec, parseZecAmountToZatoshi } from '../core/zip321.js';
 import { readShieldedAddressFromNoirWallet } from '../wallet/noir.js';
@@ -49,6 +50,20 @@ interface VerifiedSummary {
   bUpdatedAt: string;
 }
 
+class WorkerCancelledError extends Error {
+  readonly isCancelled = true;
+  constructor() {
+    super('Worker wiped');
+    this.name = 'WorkerCancelledError';
+  }
+}
+
+function isWorkerCancelledError(err: unknown): boolean {
+  return err instanceof WorkerCancelledError;
+}
+
+const WORKER_WIPE_ACK_TIMEOUT_MS = 150;
+
 class CryptoWorkerBridge {
   private worker: Worker | null = null;
   private nextId = 1;
@@ -59,10 +74,12 @@ class CryptoWorkerBridge {
 
   private ensureWorker(): Worker {
     if (!this.worker) {
-      this.worker = new Worker(new URL('../worker/crypto.worker.ts', import.meta.url), {
+      const w = new Worker(new URL('../worker/crypto.worker.ts', import.meta.url), {
         type: 'module',
       });
-      this.worker.addEventListener('message', (event: MessageEvent) => {
+      this.worker = w;
+      w.addEventListener('message', (event: MessageEvent) => {
+        if (this.worker !== w) return;
         const msg = event.data as { id: number; ok: boolean; data?: unknown; error?: string };
         const entry = this.pending.get(msg.id);
         if (!entry) return;
@@ -73,7 +90,8 @@ class CryptoWorkerBridge {
           entry.reject(new Error(msg.error ?? 'Worker error'));
         }
       });
-      this.worker.addEventListener('error', (err) => {
+      w.addEventListener('error', (err) => {
+        if (this.worker !== w) return;
         for (const [, entry] of this.pending) {
           entry.reject(new Error(err.message || 'Worker failure'));
         }
@@ -95,20 +113,57 @@ class CryptoWorkerBridge {
     });
   }
 
-  terminateAndWipe(): void {
-    if (this.worker) {
+  terminateAndWipe(options?: { immediate?: boolean }): void {
+    const prevWorker = this.worker;
+    this.worker = null;
+    for (const [, entry] of this.pending) {
+      entry.reject(new WorkerCancelledError());
+    }
+    this.pending.clear();
+
+    if (!prevWorker) return;
+
+    if (options?.immediate) {
       try {
-        this.worker.postMessage({ id: 0, type: 'wipe' });
+        prevWorker.postMessage({ id: 0, type: 'wipe' });
       } catch {
         // ignore
       }
-      this.worker.terminate();
-      this.worker = null;
+      prevWorker.terminate();
+      return;
     }
-    for (const [, entry] of this.pending) {
-      entry.reject(new Error('Worker wiped'));
+
+    const wipeId = this.nextId++;
+    let finalized = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = () => {
+      if (finalized) return;
+      finalized = true;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      prevWorker.removeEventListener('message', onWipeMessage);
+      prevWorker.removeEventListener('error', finish);
+      prevWorker.terminate();
+    };
+
+    const onWipeMessage = (event: MessageEvent) => {
+      const msg = event.data as { id?: number; ok?: boolean; data?: { wiped?: boolean } } | null;
+      if (msg && msg.id === wipeId && msg.ok && msg.data?.wiped) {
+        finish();
+      }
+    };
+
+    prevWorker.addEventListener('message', onWipeMessage);
+    prevWorker.addEventListener('error', finish);
+    timerId = setTimeout(finish, WORKER_WIPE_ACK_TIMEOUT_MS);
+    try {
+      prevWorker.postMessage({ id: wipeId, type: 'wipe' });
+    } catch {
+      finish();
     }
-    this.pending.clear();
   }
 }
 
@@ -153,6 +208,7 @@ interface AppState {
   referenceMatched: boolean;
   privateDetailsChecked: boolean;
   publicRecordsConfirmed: boolean;
+  singleSourceBscOrigin: BscAllowedOrigin | null;
   fallbackBscOrigin: BscAllowedOrigin | null;
   usedFallbackOrigin: BscAllowedOrigin | null;
   checkPublicOnlyWithoutRef: boolean;
@@ -200,6 +256,7 @@ function createInitialState(): AppState {
     referenceMatched: false,
     privateDetailsChecked: false,
     publicRecordsConfirmed: false,
+    singleSourceBscOrigin: null,
     fallbackBscOrigin: null,
     usedFallbackOrigin: null,
     checkPublicOnlyWithoutRef: false,
@@ -248,6 +305,7 @@ export function initZecSealApp(): void {
   let state = createInitialState();
   let requestGeneration = 0;
   let activeAbort: AbortController | null = null;
+  let detachWalletListeners: (() => void) | null = null;
   const activeObjectUrls = new Set<string>();
 
   const brandResetBtn = document.getElementById('brand-reset') as HTMLButtonElement;
@@ -291,7 +349,35 @@ export function initZecSealApp(): void {
     state.ufvkFrameOpen = false;
   }
 
+  function detachWallet(): void {
+    if (detachWalletListeners) {
+      const fn = detachWalletListeners;
+      detachWalletListeners = null;
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function clearSensitiveDomImmediate(): void {
+    fileInput.value = '';
+    workPanelEl.replaceChildren();
+    workPanelEl.hidden = true;
+    disclosureEl.replaceChildren();
+    disclosureEl.hidden = true;
+    detailStatusEl.textContent = '';
+    detailStatusEl.hidden = true;
+    inlineErrorEl.textContent = '';
+    inlineErrorEl.hidden = true;
+    inlineNoteEl.textContent = '';
+    inlineNoteEl.hidden = true;
+    secondaryLinksEl.replaceChildren();
+  }
+
   function fullWipe(nextScreen: AppScreenId = 'initial'): void {
+    detachWallet();
     abortInFlight();
     revokeAllObjectUrls();
     destroyUfvkFrame();
@@ -383,7 +469,7 @@ export function initZecSealApp(): void {
     );
 
     disclosureEl.appendChild(dl);
-    disclosureEl.appendChild(el('p', { class: 'scope-text', style: 'margin-top: 14px;' }, UI_LABELS.scopeReceipt));
+    disclosureEl.appendChild(el('p', { class: 'scope-text scope-text-spaced' }, UI_LABELS.scopeReceipt));
     disclosureEl.hidden = false;
   }
 
@@ -542,12 +628,12 @@ export function initZecSealApp(): void {
       }
       if (state.screen === 'order_issued' && state.revealedOrderUri) {
         workPanelEl.appendChild(
-          el('p', { class: 'inline-note', style: 'margin-top: 12px;' }, UI_LABELS.uriPrivacyWarning)
+          el('p', { class: 'inline-note inline-note-spaced' }, UI_LABELS.uriPrivacyWarning)
         );
         workPanelEl.appendChild(el('div', { class: 'reference-value' }, state.revealedOrderUri));
       }
       if (state.screen === 'order_issued' && state.showAckPanel) {
-        const amtGroup = el('div', { class: 'field-group', style: 'margin-top: 16px;' });
+        const amtGroup = el('div', { class: 'field-group field-group-spaced' });
         amtGroup.appendChild(el('label', { class: 'field-label', for: 'ack-amount' }, UI_LABELS.receivedAmountInZec));
         const amtInput = el('input', {
           id: 'ack-amount',
@@ -853,6 +939,11 @@ export function initZecSealApp(): void {
               state.showPrivateDetailsPanel ? 'Reference only' : UI_LABELS.checkPrivateDetails,
               () => {
                 state.showPrivateDetailsPanel = !state.showPrivateDetailsPanel;
+                if (!state.showPrivateDetailsPanel) {
+                  state.verifyUri = '';
+                  state.verifyBscAccount = '';
+                  state.verifyWbnb = '';
+                }
                 render();
               },
               'btn-toggle-private-details'
@@ -910,7 +1001,7 @@ export function initZecSealApp(): void {
 
       case 'single_source':
       case 'historical_unavailable':
-        if (state.fallbackBscOrigin) {
+        if (state.screen === 'single_source' && state.flowOrigin === 'verify' && state.fallbackBscOrigin && state.singleSourceBscOrigin) {
           const host = new URL(state.fallbackBscOrigin).host;
           secondaryLinksEl.appendChild(
             makeQuietButton(
@@ -920,9 +1011,15 @@ export function initZecSealApp(): void {
             )
           );
         }
-        secondaryLinksEl.appendChild(
-          makeQuietButton(UI_LABELS.inspectEvidence, () => toggleDisclosure('evidence'))
-        );
+        if (state.summary) {
+          secondaryLinksEl.appendChild(
+            makeQuietButton(UI_LABELS.inspectEvidence, () => toggleDisclosure('evidence'))
+          );
+        }
+        secondaryLinksEl.appendChild(makeQuietButton(UI_LABELS.reset, () => fullWipe('initial')));
+        break;
+
+      case 'issuance_unavailable':
         secondaryLinksEl.appendChild(makeQuietButton(UI_LABELS.reset, () => fullWipe('initial')));
         break;
 
@@ -975,31 +1072,60 @@ export function initZecSealApp(): void {
   }
 
   async function runMixedAddressDemo(): Promise<void> {
+    const myGen = requestGeneration;
     state.flowOrigin = 'sample';
     state.inlineError = '';
-    const res = await workerBridge.call<{ ok: boolean; blockReason?: string }>({
-      type: 'inspect_ua',
-      input: PUBLIC_MIXED_UA,
-    });
-    if (res.ok && res.blockReason === 'TRANSPARENT_RECEIVER') {
-      state.screen = 'receiver_blocked';
+    try {
+      const res = await workerBridge.call<{ ok: boolean; blockReason?: string }>({
+        type: 'inspect_ua',
+        input: PUBLIC_MIXED_UA,
+      });
+      if (myGen !== requestGeneration) return;
+      if (res.ok && res.blockReason === 'TRANSPARENT_RECEIVER') {
+        state.screen = 'receiver_blocked';
+        render();
+        focusHeadlineOnFailure();
+      }
+    } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
+      state.inlineError = err instanceof Error ? err.message : UI_LABELS.errUnsupportedAddress;
       render();
-      focusHeadlineOnFailure();
     }
   }
 
   async function runReadNoirWallet(): Promise<void> {
+    detachWallet();
+    const myGen = ++requestGeneration;
     state.inlineError = '';
+
+    const wipeToManualOrderEntry = (errMsg: string = UI_LABELS.errWalletUnavailable): void => {
+      fullWipe('order_input');
+      state.flowOrigin = 'order';
+      state.inlineError = errMsg;
+      render();
+    };
+
     const res = await readShieldedAddressFromNoirWallet({
+      isStale: () => myGen !== requestGeneration,
       onInvalidate: () => {
-        state.orderUa = '';
-        state.pendingQuote = null;
-        state.inlineError = UI_LABELS.errWalletUnavailable;
-        render();
+        wipeToManualOrderEntry(UI_LABELS.errWalletUnavailable);
       },
     });
+
+    if (myGen !== requestGeneration) {
+      res.unsubscribe?.();
+      return;
+    }
+
     if (!res.ok) {
+      res.unsubscribe?.();
+      if (res.code === 'REJECTED') {
+        wipeToManualOrderEntry(res.message ?? UI_LABELS.errWalletUnavailable);
+        return;
+      }
       if (res.code === 'BLOCKED_TRANSPARENT') {
+        state.orderUa = '';
+        state.pendingQuote = null;
         state.flowOrigin = 'order';
         state.screen = 'receiver_blocked';
         render();
@@ -1010,8 +1136,11 @@ export function initZecSealApp(): void {
       render();
       return;
     }
+
     if (res.address) {
+      detachWalletListeners = res.unsubscribe ?? null;
       state.orderUa = res.address;
+      state.pendingQuote = null;
       render();
     }
   }
@@ -1025,6 +1154,8 @@ export function initZecSealApp(): void {
     state.flowOrigin = 'sample';
     state.inlineError = '';
     state.disclosure = 'none';
+    state.singleSourceBscOrigin = null;
+    state.fallbackBscOrigin = null;
     state.screen = 'checking';
     render();
 
@@ -1041,19 +1172,38 @@ export function initZecSealApp(): void {
         focusHeadlineOnFailure();
         return;
       }
+      if (zOutcome.status === 'stale' || bOutcome.status === 'stale') {
+        state.screen = 'price_unavailable';
+        render();
+        focusHeadlineOnFailure();
+        return;
+      }
       if (zOutcome.status === 'single_source' || bOutcome.status === 'single_source') {
         state.screen = 'single_source';
         render();
         return;
       }
       if (zOutcome.status === 'unavailable' || bOutcome.status === 'unavailable') {
-        state.screen = 'historical_unavailable';
+        state.screen = 'issuance_unavailable';
         render();
+        focusHeadlineOnFailure();
         return;
       }
 
       const quote = computeBscQuote(bOutcome.bData, PUBLIC_SAMPLE_WBNB_WEI);
       if (!quote.ok) {
+        state.screen = 'price_unavailable';
+        render();
+        focusHeadlineOnFailure();
+        return;
+      }
+
+      const freshness = checkIssuanceFreshness(
+        zOutcome.zData.time,
+        bOutcome.bData.blockTime,
+        BigInt(Math.floor(Date.now() / 1000))
+      );
+      if (!freshness.ok) {
         state.screen = 'price_unavailable';
         render();
         focusHeadlineOnFailure();
@@ -1090,28 +1240,38 @@ export function initZecSealApp(): void {
       state.privateDetailsChecked = false;
       state.screen = 'sample_issued';
       render();
-    } catch {
-      if (myGen !== requestGeneration || signal.aborted) return;
-      state.screen = 'historical_unavailable';
+    } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration || signal.aborted) return;
+      state.screen = 'issuance_unavailable';
       render();
+      focusHeadlineOnFailure();
     } finally {
       if (myGen === requestGeneration) activeAbort = null;
     }
   }
 
   async function runOrderCheckBothChains(): Promise<void> {
+    const startGen = requestGeneration;
     state.flowOrigin = 'order';
     state.inlineError = '';
 
-    // 1. Validate private inputs strictly before any network call
-    const uaTrim = state.orderUa.trim();
-    const uaInfo = await workerBridge.call<{
+    // 1. Validate private inputs strictly (raw UA without trimming) before any network call
+    let uaInfo: {
       ok: boolean;
       canIssueMainnetUa?: boolean;
       blockReason?: string | null;
       isPublicExample?: boolean;
       normalized?: string;
-    }>({ type: 'inspect_ua', input: uaTrim });
+    };
+    try {
+      uaInfo = await workerBridge.call({ type: 'inspect_ua', input: state.orderUa });
+    } catch (err) {
+      if (isWorkerCancelledError(err) || startGen !== requestGeneration) return;
+      state.inlineError = err instanceof Error ? err.message : UI_LABELS.errUnsupportedAddress;
+      render();
+      return;
+    }
+    if (startGen !== requestGeneration) return;
 
     if (!uaInfo.ok) {
       state.inlineError = UI_LABELS.errUnsupportedAddress;
@@ -1148,6 +1308,8 @@ export function initZecSealApp(): void {
     activeAbort = new AbortController();
     const signal = activeAbort.signal;
 
+    state.singleSourceBscOrigin = null;
+    state.fallbackBscOrigin = null;
     state.screen = 'checking';
     render();
 
@@ -1164,14 +1326,21 @@ export function initZecSealApp(): void {
         focusHeadlineOnFailure();
         return;
       }
+      if (zOutcome.status === 'stale' || bOutcome.status === 'stale') {
+        state.screen = 'price_unavailable';
+        render();
+        focusHeadlineOnFailure();
+        return;
+      }
       if (zOutcome.status === 'single_source' || bOutcome.status === 'single_source') {
         state.screen = 'single_source';
         render();
         return;
       }
       if (zOutcome.status === 'unavailable' || bOutcome.status === 'unavailable') {
-        state.screen = 'historical_unavailable';
+        state.screen = 'issuance_unavailable';
         render();
+        focusHeadlineOnFailure();
         return;
       }
 
@@ -1204,10 +1373,11 @@ export function initZecSealApp(): void {
       };
       state.screen = 'order_confirm_quote';
       render();
-    } catch {
-      if (myGen !== requestGeneration || signal.aborted) return;
-      state.screen = 'historical_unavailable';
+    } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration || signal.aborted) return;
+      state.screen = 'issuance_unavailable';
       render();
+      focusHeadlineOnFailure();
     } finally {
       if (myGen === requestGeneration) activeAbort = null;
     }
@@ -1215,7 +1385,23 @@ export function initZecSealApp(): void {
 
   async function runOrderSign(): Promise<void> {
     if (!state.pendingQuote) return;
+    const myGen = requestGeneration;
     const pq = state.pendingQuote;
+
+    // Re-check Z and B freshness + 600s request expiry right before signing
+    const freshness = checkIssuanceFreshness(
+      pq.zData.time,
+      pq.bData.blockTime,
+      BigInt(Math.floor(Date.now() / 1000))
+    );
+    if (!freshness.ok) {
+      state.pendingQuote = null;
+      state.screen = 'price_unavailable';
+      render();
+      focusHeadlineOnFailure();
+      return;
+    }
+
     try {
       const issued = await workerBridge.call<{
         receiptJson: string;
@@ -1235,6 +1421,7 @@ export function initZecSealApp(): void {
         bHex: pq.bHex,
       });
 
+      if (myGen !== requestGeneration) return;
       state.receiptJson = issued.receiptJson;
       state.tamperedReceiptJson = null;
       state.summary = issued.summary;
@@ -1246,7 +1433,16 @@ export function initZecSealApp(): void {
       state.screen = 'order_issued';
       render();
     } catch (err) {
-      state.inlineError = err instanceof Error ? err.message : 'Unable to sign request.';
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
+      const msg = err instanceof Error ? err.message : 'Unable to sign request.';
+      state.pendingQuote = null;
+      if (/freshness|expired/i.test(msg)) {
+        state.screen = 'price_unavailable';
+        render();
+        focusHeadlineOnFailure();
+        return;
+      }
+      state.inlineError = msg;
       state.screen = 'order_input';
       render();
     }
@@ -1259,16 +1455,19 @@ export function initZecSealApp(): void {
       render();
       return;
     }
+    const myGen = requestGeneration;
     try {
       const res = await workerBridge.call<{ paymentUri: string; memoText: string }>({
         type: 'get_order_uri',
         nowSec: Math.floor(Date.now() / 1000),
       });
+      if (myGen !== requestGeneration) return;
       state.revealedOrderUri = res.paymentUri;
       state.revealedOrderMemo = res.memoText;
       state.inlineError = '';
       render();
     } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
       state.inlineError = err instanceof Error ? err.message : UI_LABELS.errRequestExpired;
       render();
     }
@@ -1276,6 +1475,7 @@ export function initZecSealApp(): void {
 
   async function runSignAck(): Promise<void> {
     if (!state.receiptJson) return;
+    const myGen = requestGeneration;
     state.inlineError = '';
     try {
       const res = await workerBridge.call<{ receiptJson: string; summary: VerifiedSummary }>({
@@ -1285,6 +1485,7 @@ export function initZecSealApp(): void {
         walletMemoText: state.ackMemoText,
         explicitConsent: state.ackConsent,
       });
+      if (myGen !== requestGeneration) return;
       state.receiptJson = res.receiptJson;
       state.summary = res.summary;
       state.canAcknowledge = false;
@@ -1295,39 +1496,58 @@ export function initZecSealApp(): void {
       state.screen = 'ack_signed';
       render();
     } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
       state.inlineError = err instanceof Error ? err.message : UI_LABELS.errWalletEntryDiffers;
       render();
     }
   }
 
-  async function handleOpenedReceiptText(rawText: string): Promise<void> {
+  async function handleOpenedReceiptBytes(rawBytes: Uint8Array): Promise<void> {
     // Opening a new file wipes ALL prior pinned references, receipts, and results!
     fullWipe('open_file');
+    const myGen = requestGeneration;
     state.flowOrigin = 'verify';
 
-    // Strict local verification inside connect-src 'none' worker — 0 network calls!
-    const res = await workerBridge.call<
-      VerifiedSummary | { ok: false; errorCode: string; errorMessage: string }
-    >({
-      type: 'verify_local',
-      receiptJson: rawText,
-    });
-
-    if (!res.ok) {
+    if (rawBytes.length === 0 || rawBytes.length > 4096) {
       state.screen = 'invalid_receipt';
       render();
       focusHeadlineOnFailure();
       return;
     }
 
-    state.receiptJson = rawText;
-    state.summary = res;
-    state.screen = 'local_valid';
-    render();
+    // Strict local verification inside connect-src 'none' worker on raw bytes (rejects UTF-8 BOM!) — 0 network calls!
+    try {
+      const res = await workerBridge.call<
+        VerifiedSummary | { ok: false; errorCode: string; errorMessage: string }
+      >({
+        type: 'verify_local',
+        receiptBytes: rawBytes,
+      });
+      if (myGen !== requestGeneration) return;
+
+      if (!res.ok) {
+        state.screen = 'invalid_receipt';
+        render();
+        focusHeadlineOnFailure();
+        return;
+      }
+
+      const rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rawBytes);
+      state.receiptJson = rawText;
+      state.summary = res;
+      state.screen = 'local_valid';
+      render();
+    } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
+      state.screen = 'invalid_receipt';
+      render();
+      focusHeadlineOnFailure();
+    }
   }
 
   async function runCompareReferenceOrDetails(): Promise<void> {
     if (!state.receiptJson || !state.summary) return;
+    const myGen = requestGeneration;
     state.inlineError = '';
 
     if (!state.showReferencePanel) {
@@ -1339,76 +1559,100 @@ export function initZecSealApp(): void {
       return;
     }
 
-    // If private details panel is open and populated, run full private order check (overrides reference match!)
-    if (state.showPrivateDetailsPanel && state.verifyUri.trim().length > 0) {
-      let wWei: bigint;
-      try {
-        parseBscAccountToBytes(state.verifyBscAccount.trim());
-        wWei = parseWbnbToWei(state.verifyWbnb.trim());
-      } catch {
-        state.screen = 'details_differ';
+    const refTrimmed = state.savedReferenceInput.trim();
+    const hasSavedRef = refTrimmed.length > 0;
+    const hasPrivateInputs =
+      state.showPrivateDetailsPanel &&
+      (state.verifyUri.trim().length > 0 ||
+        state.verifyBscAccount.trim().length > 0 ||
+        state.verifyWbnb.trim().length > 0);
+
+    try {
+      // P0-01: Whenever ANY non-empty separate memo reference is supplied, validate it FIRST!
+      // If it mismatches or is malformed, reject immediately with 0 network calls even if private details are also entered.
+      if (hasSavedRef) {
+        const refCmp = await workerBridge.call<{ status: string }>({
+          type: 'compare_reference',
+          receiptJson: state.receiptJson,
+          savedReference: refTrimmed,
+        });
+        if (myGen !== requestGeneration) return;
+
+        if (refCmp.status !== 'match') {
+          state.referenceMatched = false;
+          state.privateDetailsChecked = false;
+          state.screen = 'different_order';
+          render();
+          focusHeadlineOnFailure();
+          return;
+        }
+      }
+
+      // If private order details are supplied, run full private check (also passing savedReference into worker)
+      if (hasPrivateInputs) {
+        let wWei: bigint;
+        try {
+          parseBscAccountToBytes(state.verifyBscAccount.trim());
+          wWei = parseWbnbToWei(state.verifyWbnb.trim());
+        } catch {
+          state.referenceMatched = false;
+          state.privateDetailsChecked = false;
+          state.screen = 'details_differ';
+          render();
+          focusHeadlineOnFailure();
+          return;
+        }
+
+        const priv = await workerBridge.call<{ ok: boolean; failureKind?: 'reference' | 'details'; reason?: string }>({
+          type: 'compare_private',
+          receiptJson: state.receiptJson,
+          originalUri: state.verifyUri.trim(),
+          bscAccount: state.verifyBscAccount.trim(),
+          wWeiStr: wWei.toString(),
+          savedReference: hasSavedRef ? refTrimmed : undefined,
+        });
+        if (myGen !== requestGeneration) return;
+
+        if (!priv.ok) {
+          state.referenceMatched = false;
+          state.privateDetailsChecked = false;
+          state.screen = priv.failureKind === 'reference' ? 'different_order' : 'details_differ';
+          render();
+          focusHeadlineOnFailure();
+          return;
+        }
+        state.referenceMatched = true;
+        state.privateDetailsChecked = true;
+        state.checkPublicOnlyWithoutRef = false;
+        state.showReferencePanel = false;
+        state.showPrivateDetailsPanel = false;
+        state.screen = 'recheck_consent';
         render();
-        focusHeadlineOnFailure();
         return;
       }
 
-      const priv = await workerBridge.call<{ ok: boolean; reason?: string }>({
-        type: 'compare_private',
-        receiptJson: state.receiptJson,
-        originalUri: state.verifyUri.trim(),
-        bscAccount: state.verifyBscAccount.trim(),
-        wWeiStr: wWei.toString(),
-      });
-      if (!priv.ok) {
+      if (!hasSavedRef) {
+        state.referenceMatched = false;
         state.privateDetailsChecked = false;
-        state.screen = 'details_differ';
+        state.screen = 'reference_missing';
         render();
-        focusHeadlineOnFailure();
         return;
       }
-      state.referenceMatched = true;
-      state.privateDetailsChecked = true;
-      state.checkPublicOnlyWithoutRef = false;
-      state.showReferencePanel = false;
-      state.showPrivateDetailsPanel = false;
-      state.screen = 'recheck_consent';
-      render();
-      return;
-    }
 
-    const ref = state.savedReferenceInput.trim();
-    if (!ref) {
-      state.screen = 'reference_missing';
-      render();
-      return;
-    }
-
-    const cmp = await workerBridge.call<{ status: string }>({
-      type: 'compare_reference',
-      receiptJson: state.receiptJson,
-      savedReference: ref,
-    });
-
-    if (cmp.status === 'match') {
+      // Saved reference matched and no private detail fields were entered
       state.referenceMatched = true;
       state.privateDetailsChecked = false;
       state.checkPublicOnlyWithoutRef = false;
       state.showReferencePanel = false;
       state.screen = 'recheck_consent';
       render();
-      return;
-    }
-
-    if (cmp.status === 'missing') {
-      state.screen = 'reference_missing';
+    } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
+      state.referenceMatched = false;
+      state.privateDetailsChecked = false;
+      state.inlineError = err instanceof Error ? err.message : 'Unable to compare receipt.';
       render();
-      return;
     }
-
-    state.referenceMatched = false;
-    state.screen = 'different_order';
-    render();
-    focusHeadlineOnFailure();
   }
 
   async function runRecheckPublicRecords(explicitFallback?: BscAllowedOrigin): Promise<void> {
@@ -1424,9 +1668,11 @@ export function initZecSealApp(): void {
     const zData = deserializeZ(expectedZBytes);
     const bData = deserializeB(expectedBBytes);
 
-    const bscOrigins: readonly [BscAllowedOrigin, BscAllowedOrigin] = explicitFallback
-      ? [BSC_RECHECK_ORIGINS[0], explicitFallback]
-      : BSC_RECHECK_ORIGINS;
+    // Preserve whichever BSC host actually succeeded when retrying with a user-consented fallback host
+    const bscOrigins: readonly [BscAllowedOrigin, BscAllowedOrigin] =
+      explicitFallback && state.singleSourceBscOrigin
+        ? [state.singleSourceBscOrigin, explicitFallback]
+        : BSC_RECHECK_ORIGINS;
 
     state.screen = 'checking';
     state.inlineError = '';
@@ -1440,6 +1686,7 @@ export function initZecSealApp(): void {
       if (myGen !== requestGeneration || signal.aborted) return;
 
       if (zOutcome.status === 'mismatch' || bOutcome.status === 'mismatch') {
+        state.singleSourceBscOrigin = null;
         state.fallbackBscOrigin = null;
         state.screen = 'public_disagree';
         render();
@@ -1447,16 +1694,21 @@ export function initZecSealApp(): void {
         return;
       }
 
-      const fallback =
-        bOutcome.status === 'single_source' || bOutcome.status === 'unavailable'
-          ? bOutcome.fallbackOrigin ?? null
-          : null;
-      state.fallbackBscOrigin =
-        fallback && fallback !== explicitFallback && BSC_ALLOWED_ORIGINS.includes(fallback)
-          ? fallback
-          : null;
+      if (bOutcome.status === 'single_source') {
+        state.singleSourceBscOrigin = bOutcome.origin;
+        const fallback = bOutcome.fallbackOrigin ?? null;
+        state.fallbackBscOrigin =
+          fallback && fallback !== explicitFallback && BSC_ALLOWED_ORIGINS.includes(fallback)
+            ? fallback
+            : null;
+      } else {
+        state.singleSourceBscOrigin = null;
+        state.fallbackBscOrigin = null;
+      }
 
       if (zOutcome.status === 'unavailable' || bOutcome.status === 'unavailable') {
+        state.singleSourceBscOrigin = null;
+        state.fallbackBscOrigin = null;
         state.screen = 'historical_unavailable';
         render();
         return;
@@ -1469,6 +1721,7 @@ export function initZecSealApp(): void {
 
       // Both Zcash and BSC confirmed by two providers!
       state.publicRecordsConfirmed = true;
+      state.singleSourceBscOrigin = null;
       state.fallbackBscOrigin = null;
 
       // Without a matching saved reference, NEVER claim order match!
@@ -1489,6 +1742,8 @@ export function initZecSealApp(): void {
       render();
     } catch {
       if (myGen !== requestGeneration || signal.aborted) return;
+      state.singleSourceBscOrigin = null;
+      state.fallbackBscOrigin = null;
       state.screen = 'historical_unavailable';
       render();
     } finally {
@@ -1498,12 +1753,14 @@ export function initZecSealApp(): void {
 
   async function runCheckSampleDetails(mutateAmountByOneZat: boolean): Promise<void> {
     if (!state.receiptJson) return;
+    const myGen = requestGeneration;
     try {
       const res = await workerBridge.call<{ ok: boolean; reason?: string; mutated?: boolean }>({
         type: 'check_sample_details',
         receiptJson: state.receiptJson,
         mutateAmountByOneZat,
       });
+      if (myGen !== requestGeneration) return;
       if (res.ok) {
         state.privateDetailsChecked = true;
         state.screen = 'details_match';
@@ -1515,6 +1772,7 @@ export function initZecSealApp(): void {
         focusHeadlineOnFailure();
       }
     } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
       state.inlineError = err instanceof Error ? err.message : 'Unable to check sample details.';
       render();
     }
@@ -1522,17 +1780,25 @@ export function initZecSealApp(): void {
 
   async function runTamperOneByte(): Promise<void> {
     if (!state.receiptJson) return;
+    const myGen = requestGeneration;
     // Run tamper strictly inside worker on a copy; 0 network calls!
-    const res = await workerBridge.call<{ tamperedJson: string; verifyOk: boolean }>({
-      type: 'tamper_one_byte',
-      receiptJson: state.receiptJson,
-    });
-    if (!res.verifyOk) {
-      state.preTamperScreen = state.screen;
-      state.tamperedReceiptJson = res.tamperedJson;
-      state.screen = 'tamper_failed';
+    try {
+      const res = await workerBridge.call<{ tamperedJson: string; verifyOk: boolean }>({
+        type: 'tamper_one_byte',
+        receiptJson: state.receiptJson,
+      });
+      if (myGen !== requestGeneration) return;
+      if (!res.verifyOk) {
+        state.preTamperScreen = state.screen;
+        state.tamperedReceiptJson = res.tamperedJson;
+        state.screen = 'tamper_failed';
+        render();
+        focusHeadlineOnFailure();
+      }
+    } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
+      state.inlineError = err instanceof Error ? err.message : 'Unable to run tamper check.';
       render();
-      focusHeadlineOnFailure();
     }
   }
 
@@ -1541,17 +1807,26 @@ export function initZecSealApp(): void {
       fullWipe('initial');
       return;
     }
-    const res = await workerBridge.call<VerifiedSummary | { ok: false }>({
-      type: 'verify_local',
-      receiptJson: state.receiptJson,
-    });
-    if (res.ok) {
-      state.tamperedReceiptJson = null;
-      state.summary = res;
-      state.screen = state.preTamperScreen ?? 'request_matches';
-      state.preTamperScreen = null;
-      render();
-    } else {
+    const myGen = requestGeneration;
+    try {
+      const res = await workerBridge.call<VerifiedSummary | { ok: false }>({
+        type: 'verify_local',
+        receiptJson: state.receiptJson,
+      });
+      if (myGen !== requestGeneration) return;
+      if (res.ok) {
+        state.tamperedReceiptJson = null;
+        state.summary = res;
+        state.screen = state.preTamperScreen ?? 'request_matches';
+        state.preTamperScreen = null;
+        render();
+      } else {
+        state.screen = 'invalid_receipt';
+        render();
+        focusHeadlineOnFailure();
+      }
+    } catch (err) {
+      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
       state.screen = 'invalid_receipt';
       render();
       focusHeadlineOnFailure();
@@ -1649,6 +1924,7 @@ export function initZecSealApp(): void {
       case 'public_disagree':
       case 'single_source':
       case 'historical_unavailable':
+      case 'issuance_unavailable':
       case 'price_unavailable':
         if (state.flowOrigin === 'verify') {
           void runRecheckPublicRecords();
@@ -1671,7 +1947,7 @@ export function initZecSealApp(): void {
   footerHowBtn.addEventListener('click', () => toggleDisclosure('how'));
   footerPrivacyBtn.addEventListener('click', () => toggleDisclosure('privacy'));
 
-  // File picker & drag-and-drop (strict local check ONLY, 0 network calls)
+  // File picker & drag-and-drop: read raw ArrayBuffer/Uint8Array so UTF-8 BOM is rejected; 0 network calls
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
     if (!file) return;
@@ -1680,7 +1956,13 @@ export function initZecSealApp(): void {
       focusHeadlineOnFailure();
       return;
     }
-    void file.text().then((txt) => handleOpenedReceiptText(txt));
+    void file.arrayBuffer().then(
+      (buf) => handleOpenedReceiptBytes(new Uint8Array(buf)),
+      () => {
+        fullWipe('invalid_receipt');
+        focusHeadlineOnFailure();
+      }
+    );
   });
 
   document.addEventListener('dragover', (e) => {
@@ -1695,22 +1977,27 @@ export function initZecSealApp(): void {
       focusHeadlineOnFailure();
       return;
     }
-    void file.text().then((txt) => handleOpenedReceiptText(txt));
+    void file.arrayBuffer().then(
+      (buf) => handleOpenedReceiptBytes(new Uint8Array(buf)),
+      () => {
+        fullWipe('invalid_receipt');
+        focusHeadlineOnFailure();
+      }
+    );
   });
 
-  // Memory wipe on tab leave / unload / BFCache restore
-  window.addEventListener('pagehide', () => {
+  // Immediate DOM/file clear + worker terminate on tab leave / unload / BFCache restore
+  const wipeImmediateOnLeave = () => {
+    detachWallet();
     abortInFlight();
     revokeAllObjectUrls();
     destroyUfvkFrame();
-    workerBridge.terminateAndWipe();
+    clearSensitiveDomImmediate();
+    workerBridge.terminateAndWipe({ immediate: true });
     state = createInitialState();
-  });
-  window.addEventListener('beforeunload', () => {
-    abortInFlight();
-    revokeAllObjectUrls();
-    workerBridge.terminateAndWipe();
-  });
+  };
+  window.addEventListener('pagehide', wipeImmediateOnLeave);
+  window.addEventListener('beforeunload', wipeImmediateOnLeave);
   window.addEventListener('pageshow', (e) => {
     if (e.persisted) {
       fullWipe('initial');

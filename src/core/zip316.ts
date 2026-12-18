@@ -422,3 +422,15 @@ export function encodeUnifiedContainer(hrp: string, items: readonly RawUnifiedIt
   const jumbled = f4Jumble(raw, F4JUMBLE_APP_MAX_LENGTH);
   return encodeBech32m(hrp, jumbled);
 }
+
+/**
+ * Generates a deterministic synthetic Rev 0 mainnet UFVK from zero-filled dummy bytes
+ * for local offline structural inspection only. Contains zero real or test-vector key material.
+ */
+export function createSyntheticStructuralUfvk(): string {
+  return encodeUnifiedContainer('uview', [
+    { typecode: 0x00, value: new Uint8Array(65) },
+    { typecode: 0x02, value: new Uint8Array(128) },
+    { typecode: 0x03, value: new Uint8Array(96) },
+  ]);
+}

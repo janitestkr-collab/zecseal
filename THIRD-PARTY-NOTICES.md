@@ -30,11 +30,11 @@ ZecSeal is licensed under the MIT License (see `LICENSE`). It uses the following
 
 ### zcash/zcash-test-vectors
 - License: MIT (dual-licensed Apache-2.0 / MIT; used under the MIT License)
-- Copyright (c) 2019-2026 Electric Coin Company and Zcash contributors
+- Copyright (c) 2018-2021 The Electric Coin Company
 - Pinned commit: `6a879331667069e13b206aef42d8713fc9011ecf`
 - Source: https://github.com/zcash/zcash-test-vectors
-- Extracted columns: public Unified Addresses (`unified_address.json` `[5][6]` and `[29][6]`), public Unified Full Viewing Key (`unified_full_viewing_keys.json` `[11][5]`), and public F4Jumble byte pairs (`f4jumble.json`). Zero seeds or spending keys are included.
+- Extracted columns: public Unified Addresses (`unified_address.json` `[5][6]` and `[29][6]`) and public F4Jumble byte pairs (`f4jumble.json`). Zero seeds, spending keys, or viewing key columns are included.
 
 ## Excluded Packages
 
-- `@rhea-finance/zcash-wallet-adapter` (upstream repository: https://github.com/NoirWallet/zcash-wallet-adapter) is intentionally excluded from all dependencies, types, imports, fixtures, and styles because its README states that the project license and copyright holder are pending a maintainer decision.
+- The external Zcash wallet adapter (upstream repository: https://github.com/NoirWallet/zcash-wallet-adapter) is intentionally excluded from all dependencies, types, imports, fixtures, and styles because its README states that the project license and copyright holder are pending a maintainer decision.

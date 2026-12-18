@@ -56,6 +56,35 @@ const MAX_UINT32 = 0xffffffffn;
 const TWO_255 = 1n << 255n;
 const TWO_256 = 1n << 256n;
 
+export type BscRpcErrorCategory = 'transport' | 'historical_unavailable' | 'format' | 'conflict';
+
+export class BscRpcError extends Error {
+  readonly category: BscRpcErrorCategory;
+  constructor(category: BscRpcErrorCategory, message: string) {
+    super(message);
+    this.name = 'BscRpcError';
+    this.category = category;
+  }
+}
+
+export function isBscConflictError(err: unknown): err is BscRpcError {
+  return err instanceof BscRpcError && err.category === 'conflict';
+}
+
+function isBscFallbackEligibleError(err: unknown): boolean {
+  return (
+    err instanceof BscRpcError &&
+    (err.category === 'transport' || err.category === 'historical_unavailable')
+  );
+}
+
+/**
+ * §2.2 BSC issuance freshness window: hold when blockTime <= nowSec - 120s or blockTime >= nowSec + 30s.
+ */
+export function isBscFreshForIssuance(bBlockTime: bigint, nowSec: bigint): boolean {
+  return bBlockTime > nowSec - 120n && bBlockTime < nowSec + 30n;
+}
+
 export function assertAllowedBscOrigin(origin: string): BscAllowedOrigin {
   if (!ALLOWED_SET.has(origin)) {
     throw new Error(`Disallowed BSC RPC origin: ${origin}`);
@@ -288,23 +317,52 @@ async function postJsonRpcOnce(
     signal.addEventListener('abort', onParentAbort, { once: true });
   }
   try {
-    const res = await fetchFn(origin, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-      credentials: 'omit',
-      redirect: 'error',
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (res.status !== 200) {
-      throw new Error(`BSC RPC HTTP ${res.status}`);
+    let res: Response;
+    try {
+      res = await fetchFn(origin, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw new BscRpcError(
+        'transport',
+        err instanceof Error ? err.message : 'BSC RPC network failure'
+      );
     }
-    return await res.json();
+    if (res.status !== 200) {
+      const isTransient = res.status === 408 || res.status === 429 || (res.status >= 500 && res.status <= 599);
+      throw new BscRpcError(isTransient ? 'transport' : 'format', `BSC RPC HTTP ${res.status}`);
+    }
+    try {
+      return await res.json();
+    } catch (err) {
+      throw new BscRpcError(
+        'format',
+        err instanceof Error ? `Invalid BSC JSON-RPC response: ${err.message}` : 'Invalid BSC JSON-RPC response'
+      );
+    }
   } finally {
     clearTimeout(timeoutId);
     if (signal) signal.removeEventListener('abort', onParentAbort);
   }
+}
+
+function classifyJsonRpcItemError(code: number, message: string): BscRpcErrorCategory {
+  if (/missing trie node|state.*not available|pruned|header not found|block not found|unknown block|historical|archive|distance to target block/i.test(message)) {
+    return 'historical_unavailable';
+  }
+  if (code === -32005 || /rate limit|too many requests|timeout|temporarily unavailable|busy|try again/i.test(message)) {
+    return 'transport';
+  }
+  if (code === -32600 || code === -32601 || code === -32602 || code === -32700) {
+    return 'format';
+  }
+  return 'historical_unavailable';
 }
 
 export async function callBscJsonRpcBatch(
@@ -316,48 +374,60 @@ export async function callBscJsonRpcBatch(
   const fetchFn = options?.fetchFn ?? globalThis.fetch;
   const expectedIds = new Set(requests.map((r) => r.id));
   if (expectedIds.size !== requests.length) {
-    throw new Error('Duplicate JSON-RPC request ids');
+    throw new BscRpcError('format', 'Duplicate JSON-RPC request ids');
   }
 
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (options?.signal?.aborted) throw new Error('Request aborted');
+    if (options?.signal?.aborted) throw new BscRpcError('transport', 'Request aborted');
     try {
       const body = requests.length === 1 ? requests[0]! : [...requests];
       const raw = await postJsonRpcOnce(safeOrigin, body, fetchFn, options?.signal);
       const items: JsonRpcResponseItem[] = Array.isArray(raw) ? raw : [raw as JsonRpcResponseItem];
       if (items.length !== requests.length) {
-        throw new Error(`JSON-RPC batch length mismatch: expected ${requests.length}, got ${items.length}`);
+        throw new BscRpcError(
+          'format',
+          `JSON-RPC batch length mismatch: expected ${requests.length}, got ${items.length}`
+        );
       }
       const results = new Map<number, unknown>();
       for (const item of items) {
-        if (!item || typeof item !== 'object') throw new Error('Invalid JSON-RPC response item');
-        if (item.jsonrpc !== '2.0') throw new Error('Invalid JSON-RPC version');
+        if (!item || typeof item !== 'object') {
+          throw new BscRpcError('format', 'Invalid JSON-RPC response item');
+        }
+        if (item.jsonrpc !== '2.0') {
+          throw new BscRpcError('format', 'Invalid JSON-RPC version');
+        }
         if (typeof item.id !== 'number' || !expectedIds.has(item.id)) {
-          throw new Error('Unexpected JSON-RPC response id');
+          throw new BscRpcError('format', 'Unexpected JSON-RPC response id');
         }
         if (results.has(item.id)) {
-          throw new Error(`Duplicate JSON-RPC response id ${item.id}`);
+          throw new BscRpcError('format', `Duplicate JSON-RPC response id ${item.id}`);
         }
         if (item.error) {
           const msg = typeof item.error.message === 'string' ? item.error.message : 'RPC error';
-          throw new Error(`BSC RPC error (${item.error.code}): ${msg}`);
+          const cat = classifyJsonRpcItemError(item.error.code, msg);
+          throw new BscRpcError(cat, `BSC RPC error (${item.error.code}): ${msg}`);
         }
         if (!('result' in item)) {
-          throw new Error('Missing JSON-RPC result field');
+          throw new BscRpcError('format', 'Missing JSON-RPC result field');
         }
         results.set(item.id, item.result);
       }
       if (results.size !== expectedIds.size) {
-        throw new Error('Missing JSON-RPC response id(s)');
+        throw new BscRpcError('format', 'Missing JSON-RPC response id(s)');
       }
       return results;
     } catch (err) {
       lastErr = err;
       if (options?.signal?.aborted) throw err;
+      const isTransientTransport = err instanceof BscRpcError && err.category === 'transport';
+      if (!isTransientTransport) {
+        throw err;
+      }
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error('BSC RPC batch failed');
+  throw lastErr instanceof Error ? lastErr : new BscRpcError('transport', 'BSC RPC batch failed');
 }
 
 interface RawBlockHeader {
@@ -368,17 +438,22 @@ interface RawBlockHeader {
 }
 
 function parseBlockHeader(raw: unknown, expectedBlockNumber?: bigint): RawBlockHeader {
-  if (!raw || typeof raw !== 'object') throw new Error('Missing BSC block object');
+  if (raw === null) {
+    throw new BscRpcError('historical_unavailable', 'BSC block not available on provider');
+  }
+  if (!raw || typeof raw !== 'object') {
+    throw new BscRpcError('format', 'Missing BSC block object');
+  }
   const obj = raw as Record<string, unknown>;
   const number = decodeHexQuantity(obj.number);
   const timestamp = decodeHexQuantity(obj.timestamp);
   if (typeof obj.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(obj.hash)) {
-    throw new Error('Invalid BSC block hash');
+    throw new BscRpcError('format', 'Invalid BSC block hash');
   }
   const hashHex = obj.hash.slice(2).toLowerCase();
-  if (!isStrictLowerHex(hashHex, 32)) throw new Error('Invalid BSC block hash');
+  if (!isStrictLowerHex(hashHex, 32)) throw new BscRpcError('format', 'Invalid BSC block hash');
   if (expectedBlockNumber !== undefined && number !== expectedBlockNumber) {
-    throw new Error('BSC block number mismatch');
+    throw new BscRpcError('conflict', 'BSC block number mismatch');
   }
   return {
     number,
@@ -416,7 +491,7 @@ export async function fetchBscAtBlock(
   );
   const chainId = decodeHexQuantity(headMap.get(1));
   if (chainId !== BSC_CHAIN_ID) {
-    throw new Error(`Wrong BSC chainId: ${chainId.toString()}`);
+    throw new BscRpcError('conflict', `Wrong BSC chainId: ${chainId.toString()}`);
   }
   const blockBefore = parseBlockHeader(headMap.get(2), blockNumber);
 
@@ -459,7 +534,7 @@ export async function fetchBscAtBlock(
     for (const c of group) {
       const v = res.get(c.id);
       if (typeof v !== 'string' || v === '0x') {
-        throw new Error(`Empty or invalid eth_call result for call ${c.id}`);
+        throw new BscRpcError('conflict', `Empty or invalid eth_call result for call ${c.id}`);
       }
       allResults.set(c.id, v);
     }
@@ -473,30 +548,30 @@ export async function fetchBscAtBlock(
   );
   const blockAfter = parseBlockHeader(postMap.get(30), blockNumber);
   if (!equalBytes(blockBefore.hashBytes, blockAfter.hashBytes)) {
-    throw new Error('BSC block hash changed during reads');
+    throw new BscRpcError('conflict', 'BSC block hash changed during reads');
   }
 
   // Validate pinned contracts & normalize token0/token1 reserves by address
   const zecSymbol = decodeAbiString(allResults.get(10)!);
-  if (zecSymbol !== 'ZEC') throw new Error(`Unexpected ZEC symbol "${zecSymbol}"`);
+  if (zecSymbol !== 'ZEC') throw new BscRpcError('conflict', `Unexpected ZEC symbol "${zecSymbol}"`);
 
   const zecDecimals = decodeAbiUint(allResults.get(11)!, 8);
-  if (zecDecimals !== 18n) throw new Error(`Unexpected ZEC decimals ${zecDecimals}`);
+  if (zecDecimals !== 18n) throw new BscRpcError('conflict', `Unexpected ZEC decimals ${zecDecimals}`);
 
   const totalSupply = decodeAbiUint(allResults.get(12)!, 256);
-  if (totalSupply <= 0n) throw new Error('ZEC totalSupply must be positive');
+  if (totalSupply <= 0n) throw new BscRpcError('conflict', 'ZEC totalSupply must be positive');
 
   const wbnbDecimals = decodeAbiUint(allResults.get(13)!, 8);
-  if (wbnbDecimals !== 18n) throw new Error(`Unexpected WBNB decimals ${wbnbDecimals}`);
+  if (wbnbDecimals !== 18n) throw new BscRpcError('conflict', `Unexpected WBNB decimals ${wbnbDecimals}`);
 
   const factoryPair = decodeAbiAddress(allResults.get(14)!);
   if (factoryPair !== BSC_CONTRACTS.pair) {
-    throw new Error(`Factory getPair mismatch: ${factoryPair}`);
+    throw new BscRpcError('conflict', `Factory getPair mismatch: ${factoryPair}`);
   }
 
   const pairFactory = decodeAbiAddress(allResults.get(15)!);
   if (pairFactory !== BSC_CONTRACTS.factory) {
-    throw new Error(`Pair factory mismatch: ${pairFactory}`);
+    throw new BscRpcError('conflict', `Pair factory mismatch: ${pairFactory}`);
   }
 
   const token0 = decodeAbiAddress(allResults.get(16)!);
@@ -512,24 +587,28 @@ export async function fetchBscAtBlock(
     rz = r1;
     rw = r0;
   } else {
-    throw new Error(`Unexpected pair tokens: ${token0}, ${token1}`);
+    throw new BscRpcError('conflict', `Unexpected pair tokens: ${token0}, ${token1}`);
   }
   if (rz <= 0n || rw <= 0n) {
-    throw new Error('Zero pair reserve');
+    throw new BscRpcError('conflict', 'Zero pair reserve');
   }
 
   const feedDesc = decodeAbiString(allResults.get(19)!);
-  if (feedDesc !== 'BNB / USD') throw new Error(`Unexpected Chainlink description "${feedDesc}"`);
+  if (feedDesc !== 'BNB / USD') {
+    throw new BscRpcError('conflict', `Unexpected Chainlink description "${feedDesc}"`);
+  }
 
   const feedDecimals = decodeAbiUint(allResults.get(20)!, 8);
-  if (feedDecimals !== 8n) throw new Error(`Unexpected Chainlink decimals ${feedDecimals}`);
+  if (feedDecimals !== 8n) {
+    throw new BscRpcError('conflict', `Unexpected Chainlink decimals ${feedDecimals}`);
+  }
 
   const round = decodeAbiLatestRoundData(allResults.get(21)!);
   if (round.roundId <= 0n || round.answer <= 0n) {
-    throw new Error('Invalid Chainlink roundId or non-positive answer');
+    throw new BscRpcError('conflict', 'Invalid Chainlink roundId or non-positive answer');
   }
   if (round.startedAt <= 0n || round.startedAt > round.updatedAt || round.updatedAt > blockBefore.timestamp) {
-    throw new Error('Invalid Chainlink timestamps relative to block timestamp');
+    throw new BscRpcError('conflict', 'Invalid Chainlink timestamps relative to block timestamp');
   }
 
   const bData: BPublicData = {
@@ -558,6 +637,7 @@ export async function fetchBscAtBlock(
 export type BscConsensusOutcome =
   | { status: 'ok'; bData: BPublicData; bBytes: Uint8Array; origins: BscAllowedOrigin[] }
   | { status: 'mismatch'; reason: string }
+  | { status: 'stale'; reason: string }
   | {
       status: 'single_source';
       origin: BscAllowedOrigin;
@@ -566,11 +646,11 @@ export type BscConsensusOutcome =
       fallbackOrigin?: BscAllowedOrigin;
       reason: string;
     }
-  | { status: 'unavailable'; fallbackOrigin?: BscAllowedOrigin; reason: string };
+  | { status: 'unavailable'; reason: string };
 
 /**
  * Issuance path: dataseed + PublicNode, chainId=0x38, tip diff <= 64, select min(tip) - 12,
- * block time within [now - 120s, now + 30s], all 12 reads identical.
+ * block time strictly inside (now - 120s, now + 30s) per §2.2, all 12 reads identical.
  */
 export async function fetchBscForIssuance(options?: {
   fetchFn?: FetchLike;
@@ -592,11 +672,19 @@ export async function fetchBscForIssuance(options?: {
         options
       );
       const chainId = decodeHexQuantity(m.get(1));
-      if (chainId !== BSC_CHAIN_ID) throw new Error(`Wrong chainId ${chainId}`);
+      if (chainId !== BSC_CHAIN_ID) {
+        throw new BscRpcError('conflict', `Wrong chainId ${chainId}`);
+      }
       const tip = decodeHexQuantity(m.get(2));
       return { origin, tip };
     })
   );
+
+  for (const r of tipResults) {
+    if (r.status === 'rejected' && isBscConflictError(r.reason)) {
+      return { status: 'mismatch', reason: r.reason.message };
+    }
+  }
 
   const okTips = tipResults
     .filter((r): r is PromiseFulfilledResult<{ origin: BscAllowedOrigin; tip: bigint }> => r.status === 'fulfilled')
@@ -618,6 +706,9 @@ export async function fetchBscForIssuance(options?: {
         reason: 'Only one BSC provider responded',
       };
     } catch (err) {
+      if (isBscConflictError(err)) {
+        return { status: 'mismatch', reason: err.message };
+      }
       return {
         status: 'unavailable',
         reason: err instanceof Error ? err.message : 'Single BSC provider read failed',
@@ -640,6 +731,13 @@ export async function fetchBscForIssuance(options?: {
   const obsResults = await Promise.allSettled(
     okTips.map((t) => fetchBscAtBlock(t.origin, targetBlock, options))
   );
+
+  for (const r of obsResults) {
+    if (r.status === 'rejected' && isBscConflictError(r.reason)) {
+      return { status: 'mismatch', reason: r.reason.message };
+    }
+  }
+
   const okObs = obsResults
     .filter((r): r is PromiseFulfilledResult<BscProviderObservation> => r.status === 'fulfilled')
     .map((r) => r.value);
@@ -662,8 +760,8 @@ export async function fetchBscForIssuance(options?: {
   if (!equalBytes(obsA.bBytes, obsB.bBytes)) {
     return { status: 'mismatch', reason: 'BSC providers disagreed on block or contract state' };
   }
-  if (obsA.bData.blockTime < nowSec - 120n || obsA.bData.blockTime > nowSec + 30n) {
-    return { status: 'mismatch', reason: 'BSC block timestamp outside issuance freshness window' };
+  if (!isBscFreshForIssuance(obsA.bData.blockTime, nowSec)) {
+    return { status: 'stale', reason: 'BSC block timestamp outside issuance freshness window' };
   }
 
   return {
@@ -676,8 +774,10 @@ export async function fetchBscForIssuance(options?: {
 
 /**
  * Historical verification path: PublicNode + PancakeSwap RPC by default.
- * If one or both fail due to transport/missing historical trie node, returns fallbackOrigin
- * (the remaining allowlisted host) for explicit user-consented retry — NEVER masking conflicts!
+ * Any consistency conflict (wrong chainId, block hash change, wrong factory/pair/tokens,
+ * or differing data) immediately returns 'mismatch' with ZERO fallback suggestion.
+ * Fallback to the remaining allowlisted host is offered ONLY when exactly one host failed
+ * transport or lacked historical state, while preserving whichever host actually succeeded.
  */
 export async function verifyBscHistorical(
   expectedBBytes: Uint8Array,
@@ -694,6 +794,13 @@ export async function verifyBscHistorical(
   const obsResults = await Promise.allSettled(
     origins.map((origin) => fetchBscAtBlock(origin, targetBlockNumber, options))
   );
+
+  for (const r of obsResults) {
+    if (r.status === 'rejected' && isBscConflictError(r.reason)) {
+      return { status: 'mismatch', reason: r.reason.message };
+    }
+  }
+
   const okObs = obsResults
     .filter((r): r is PromiseFulfilledResult<BscProviderObservation> => r.status === 'fulfilled')
     .map((r) => r.value);
@@ -701,7 +808,6 @@ export async function verifyBscHistorical(
   if (okObs.length === 0) {
     return {
       status: 'unavailable',
-      fallbackOrigin: remainingFallback,
       reason: 'Historical BSC contract state unavailable from both providers',
     };
   }
@@ -710,12 +816,14 @@ export async function verifyBscHistorical(
     if (!equalBytes(only.bBytes, expectedBBytes)) {
       return { status: 'mismatch', reason: 'BSC provider disagreed with receipt B bytes' };
     }
+    const failed = obsResults.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    const canOfferFallback = Boolean(failed && isBscFallbackEligibleError(failed.reason));
     return {
       status: 'single_source',
       origin: only.origin,
       bData: only.bData,
       bBytes: only.bBytes,
-      fallbackOrigin: remainingFallback,
+      ...(canOfferFallback && remainingFallback ? { fallbackOrigin: remainingFallback } : {}),
       reason: 'Only one BSC provider confirmed historical contract state',
     };
   }

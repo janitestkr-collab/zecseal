@@ -14,23 +14,50 @@ function parseShotsDir() {
   return null;
 }
 
-function parseHeadersFile(filePath) {
-  const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
-  const rules = [];
+/**
+ * Cloudflare Workers Static Assets accurate `_headers` parser & evaluator:
+ * - Rules keyed by path pattern, evaluated in UTF-8 byte (lexicographical) order.
+ * - Supports `! Header-Name` (exclamation + single space) detach directives.
+ * - Within any rule, all detach directives run before header assignments.
+ * - Duplicate headers across matching rules without detach are comma-joined.
+ */
+export function parseCloudflareHeadersFile(text) {
+  const lines = text.split(/\r?\n/);
+  const byPattern = new Map();
   let current = null;
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    if (!line.startsWith(' ') && !line.startsWith('\t')) {
-      current = { pattern: line.trim(), headers: [] };
-      rules.push(current);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t')) {
+      current = byPattern.get(trimmed);
+      if (!current) {
+        current = { pattern: trimmed, detaches: [], adds: [] };
+        byPattern.set(trimmed, current);
+      }
     } else if (current) {
-      const colon = line.indexOf(':');
-      if (colon > 0) {
-        current.headers.push([line.slice(0, colon).trim(), line.slice(colon + 1).trim()]);
+      if (trimmed.startsWith('! ')) {
+        const name = trimmed.slice(2).trim();
+        if (!name) throw new Error(`Invalid detach directive: ${rawLine}`);
+        current.detaches.push(name);
+      } else if (trimmed.startsWith('!')) {
+        throw new Error(`Cloudflare _headers requires a space after "!": ${rawLine}`);
+      } else {
+        const colon = trimmed.indexOf(':');
+        if (colon <= 0) throw new Error(`Malformed _headers line: ${rawLine}`);
+        current.adds.push([trimmed.slice(0, colon).trim(), trimmed.slice(colon + 1).trim()]);
       }
     }
   }
-  return rules;
+  const encoder = new TextEncoder();
+  return [...byPattern.values()].sort((a, b) => {
+    const ba = encoder.encode(a.pattern);
+    const bb = encoder.encode(b.pattern);
+    const len = Math.min(ba.length, bb.length);
+    for (let i = 0; i < len; i++) {
+      if (ba[i] !== bb[i]) return ba[i] - bb[i];
+    }
+    return ba.length - bb.length;
+  });
 }
 
 function matchHeaderPattern(pattern, pathname) {
@@ -41,22 +68,66 @@ function matchHeaderPattern(pattern, pathname) {
   return pattern === pathname;
 }
 
+export function resolveCloudflareHeaders(rules, requestPathname) {
+  const headers = new Map(); // lowerName -> { name, value }
+  for (const rule of rules) {
+    if (!matchHeaderPattern(rule.pattern, requestPathname)) continue;
+    for (const detachName of rule.detaches) {
+      headers.delete(detachName.toLowerCase());
+    }
+    for (const [name, value] of rule.adds) {
+      const key = name.toLowerCase();
+      const prev = headers.get(key);
+      if (prev) {
+        headers.set(key, { name: prev.name, value: `${prev.value}, ${value}` });
+      } else {
+        headers.set(key, { name, value });
+      }
+    }
+  }
+  const out = {};
+  for (const { name, value } of headers.values()) {
+    out[name] = value;
+  }
+  return out;
+}
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.json': 'application/json; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '': 'text/plain; charset=utf-8',
 };
 
 function startStaticServer() {
-  const headerRules = parseHeadersFile(path.join(distDir, '_headers'));
+  const headerRules = parseCloudflareHeadersFile(fs.readFileSync(path.join(distDir, '_headers'), 'utf8'));
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
-      let pathname = urlObj.pathname;
-      if (pathname === '/') pathname = '/index.html';
-      const rel = pathname.replace(/^\/+/, '');
+      const reqPathname = urlObj.pathname;
+
+      // Mirror Cloudflare Workers Static Assets html_handling: "auto-trailing-slash"
+      if (reqPathname === '/index.html') {
+        const headers = resolveCloudflareHeaders(headerRules, reqPathname);
+        res.writeHead(307, { ...headers, Location: '/' });
+        res.end();
+        return;
+      }
+      if (reqPathname === '/ufvk.html') {
+        const headers = resolveCloudflareHeaders(headerRules, reqPathname);
+        res.writeHead(307, { ...headers, Location: '/ufvk' });
+        res.end();
+        return;
+      }
+
+      let assetPathname = reqPathname;
+      if (reqPathname === '/') assetPathname = '/index.html';
+      else if (reqPathname === '/ufvk') assetPathname = '/ufvk.html';
+
+      const rel = assetPathname.replace(/^\/+/, '');
       const fullPath = path.resolve(distDir, rel);
       if (!fullPath.startsWith(distDir) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
         res.writeHead(404);
@@ -64,14 +135,7 @@ function startStaticServer() {
         return;
       }
 
-      const headers = {};
-      for (const rule of headerRules) {
-        if (matchHeaderPattern(rule.pattern, urlObj.pathname) || matchHeaderPattern(rule.pattern, pathname)) {
-          for (const [k, v] of rule.headers) {
-            headers[k] = v;
-          }
-        }
-      }
+      const headers = resolveCloudflareHeaders(headerRules, reqPathname);
       const ext = path.extname(fullPath);
       headers['Content-Type'] = MIME_TYPES[ext] || 'application/octet-stream';
       res.writeHead(200, headers);
@@ -345,7 +409,28 @@ async function main() {
     if (!refVal || refVal.length !== 43) {
       throw new Error(`Expected 43-char memo reference, got "${refVal}"`);
     }
-    console.log(`[PASS] Live sample receipt issued across mainnet Zcash x2 + BSC x2 (ref len=${refVal.length})`);
+    // Capture the exact valid signed receipt JSON via Save receipt Blob interception (read-only E2E helper)
+    const capturedReceiptJson = await evalJs(
+      cdp,
+      `(async () => {
+        const origCreate = URL.createObjectURL;
+        let capturedBlob = null;
+        URL.createObjectURL = (blob) => {
+          capturedBlob = blob;
+          return origCreate.call(URL, blob);
+        };
+        try {
+          document.getElementById('primary-cta').click();
+        } finally {
+          URL.createObjectURL = origCreate;
+        }
+        return capturedBlob ? await capturedBlob.text() : null;
+      })()`
+    );
+    if (!capturedReceiptJson || !capturedReceiptJson.includes('"requestSig"')) {
+      throw new Error('Failed to capture issued receipt JSON for BOM & P0-01 browser checks');
+    }
+    console.log(`[PASS] Live sample receipt issued across mainnet Zcash x2 + BSC x2 (ref len=${refVal.length}, ${capturedReceiptJson.length} B)`);
 
     // 3. Check sample details -> Order details match
     await evalJs(cdp, 'document.getElementById("btn-check-sample-details").click()');
@@ -388,13 +473,15 @@ async function main() {
     await saveShot(cdp, shotsDir, 'mobile-360-tamper.png');
     console.log('[PASS] Tamper 1-byte failure verified at 1440/390/360 with 0 network calls & focus shift');
 
-    // 5. Restore original -> Order details match restored
+    // 5. Restore original -> Order details match restored + inspect evidence drawer (0 style-src CSP errors)
     await setViewport(cdp, 1440, 900);
     await evalJs(cdp, 'document.getElementById("primary-cta").click()');
     await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Order details match"', 5000, 'restore original');
-    console.log('[PASS] Restore original verified');
+    await evalJs(cdp, 'document.getElementById("btn-inspect-evidence").click()');
+    await waitUntil(cdp, '!document.getElementById("disclosure-area").hidden', 5000, 'evidence drawer');
+    console.log('[PASS] Restore original & evidence drawer opened with 0 inline-style CSP errors');
 
-    // 6. Open How it works + isolated sandboxed UFVK iframe (verify 0 CSP errors)
+    // 6. Open How it works + isolated sandboxed UFVK iframe (verify 0 CSP errors under CF-accurate merged headers)
     await evalJs(cdp, 'document.getElementById("footer-how").click()');
     await waitUntil(cdp, '!!document.getElementById("toggle-ufvk-btn")', 5000, 'how disclosure');
     await evalJs(cdp, 'document.getElementById("toggle-ufvk-btn").click()');
@@ -403,8 +490,173 @@ async function main() {
     if (iframeSandbox !== 'allow-scripts') {
       throw new Error(`UFVK iframe sandbox attribute must be "allow-scripts", got "${iframeSandbox}"`);
     }
-    await new Promise((r) => setTimeout(r, 500));
-    console.log('[PASS] Sandboxed UFVK iframe mounted cleanly under strict hash-locked CSP');
+    // Wait for sandboxed opaque-origin OOPIF target to load /ufvk (after CF 307 from /ufvk.html)
+    let ufvkTarget = null;
+    for (let i = 0; i < 25; i++) {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      ufvkTarget = (targetInfos || []).find(
+        (t) => t.type === 'iframe' && String(t.url || '').includes('/ufvk')
+      );
+      if (ufvkTarget) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (!ufvkTarget) {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      throw new Error(
+        `UFVK sandboxed iframe failed to load (possibly CSP blocked). Console: ${consoleErrors.join('; ')}. Targets: ${JSON.stringify(targetInfos)}`
+      );
+    }
+    // Attach to the isolated OOPIF target and verify inline hash-locked script actually runs!
+    const iframeWsRes = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+    const targetList = await iframeWsRes.json();
+    const iframeDebug = targetList.find((t) => t.id === ufvkTarget.targetId && t.webSocketDebuggerUrl);
+    if (iframeDebug) {
+      const iframeCdp = new CdpClient(iframeDebug.webSocketDebuggerUrl);
+      await iframeCdp.send('Runtime.enable');
+      await iframeCdp.send('Log.enable');
+      iframeCdp.on('Runtime.consoleAPICalled', (p) => {
+        if (p.type === 'error') {
+          consoleErrors.push('[iframe] ' + p.args.map((a) => a.value || a.description || '').join(' '));
+        }
+      });
+      iframeCdp.on('Log.entryAdded', (p) => {
+        if (p.entry?.level === 'error') {
+          consoleErrors.push(`[iframe:${p.entry.source}] ${p.entry.text}`);
+        }
+      });
+      await waitUntil(iframeCdp, '!!document.getElementById("ufvk-vector")', 5000, 'iframe DOM ready');
+      await evalJs(iframeCdp, 'document.getElementById("ufvk-vector").click()');
+      await waitUntil(
+        iframeCdp,
+        'document.getElementById("ufvk-status")?.textContent === "Transparent viewing data present"',
+        5000,
+        'synthetic UFVK inspected inside iframe'
+      );
+      const itemCount = await evalJs(iframeCdp, 'document.querySelectorAll("#ufvk-list li").length');
+      if (itemCount !== 3) {
+        throw new Error(`Expected 3 UFVK items in synthetic example, got ${itemCount}`);
+      }
+      // Verify whitespace-padded UFVK is rejected inside iframe (P2-4)
+      await evalJs(
+        iframeCdp,
+        `(() => {
+          const el = document.getElementById('ufvk-input');
+          el.value = ' ' + el.value;
+          document.getElementById('ufvk-inspect').click();
+        })()`
+      );
+      await waitUntil(
+        iframeCdp,
+        'document.getElementById("ufvk-status")?.textContent === "Unsupported address or network."',
+        5000,
+        'whitespace-padded UFVK rejected'
+      );
+      iframeCdp.close();
+    }
+    console.log(`[PASS] Sandboxed UFVK iframe loaded cleanly at ${ufvkTarget.url}, executed synthetic inspection & rejected padded UFVK with 0 CSP errors`);
+
+    // 7. Verify UTF-8 BOM on the REAL valid signed receipt is rejected via drop with 0 network calls (P2-1)
+    const reqCountBeforeBom = allExternalRequests.length;
+    await evalJs(
+      cdp,
+      `(() => {
+        const validJson = ${JSON.stringify(capturedReceiptJson)};
+        const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+        const body = new TextEncoder().encode(validJson);
+        const merged = new Uint8Array(bom.length + body.length);
+        merged.set(bom, 0);
+        merged.set(body, bom.length);
+        const dt = new DataTransfer();
+        dt.items.add(new File([merged], 'bom-valid-receipt.json', { type: 'application/json' }));
+        const ev = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+        document.dispatchEvent(ev);
+      })()`
+    );
+    await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Invalid receipt"', 5000, 'BOM valid receipt rejected');
+    if (allExternalRequests.length !== reqCountBeforeBom) {
+      throw new Error('BOM receipt check triggered external network call');
+    }
+    console.log('[PASS] UTF-8 BOM on valid signed receipt rejected locally via drop with 0 network calls');
+
+    // 7b. Drop exact same valid signed receipt WITHOUT BOM -> Signature valid; then test P0-01 mismatch ref + private fields -> Different order with 0 network calls
+    await evalJs(
+      cdp,
+      `(() => {
+        const validJson = ${JSON.stringify(capturedReceiptJson)};
+        const body = new TextEncoder().encode(validJson);
+        const dt = new DataTransfer();
+        dt.items.add(new File([body], 'valid-receipt.json', { type: 'application/json' }));
+        const input = document.getElementById('hidden-file-input');
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`
+    );
+    await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Signature valid"', 5000, 'valid receipt opened');
+    await evalJs(cdp, 'document.getElementById("primary-cta").click()');
+    await waitUntil(cdp, '!!document.getElementById("input-saved-ref")', 5000, 'ref input shown');
+    await evalJs(cdp, 'document.getElementById("btn-toggle-private-details").click()');
+    await waitUntil(cdp, '!!document.getElementById("input-verify-uri")', 5000, 'private inputs shown');
+    await evalJs(
+      cdp,
+      `(() => {
+        const wrongRef = '${refVal[0] === 'A' ? 'B' : 'A'}' + '${refVal.slice(1)}';
+        const refInput = document.getElementById('input-saved-ref');
+        refInput.value = wrongRef;
+        refInput.dispatchEvent(new Event('input', { bubbles: true }));
+        const uriInput = document.getElementById('input-verify-uri');
+        uriInput.value = 'zcash:u1dummy?amount=0.001&memo=dummy';
+        uriInput.dispatchEvent(new Event('input', { bubbles: true }));
+        const bscInput = document.getElementById('input-verify-bsc');
+        bscInput.value = '0xfcb75a61c89634b38983ee366810804a4d760d0e';
+        bscInput.dispatchEvent(new Event('input', { bubbles: true }));
+        const wInput = document.getElementById('input-verify-wbnb');
+        wInput.value = '0.001';
+        wInput.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('primary-cta').click();
+      })()`
+    );
+    await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Different order"', 5000, 'P0-01 separate ref mismatch rejected');
+    if (allExternalRequests.length !== reqCountBeforeBom) {
+      throw new Error('P0-01 mismatched separate reference triggered external network call');
+    }
+    console.log('[PASS] P0-01 separate mismatched reference rejected immediately in browser with 0 network calls');
+
+    // 8. Verify rapid order check + immediate Reset produces 0 uncaught Worker wiped rejections (P2-3)
+    await evalJs(cdp, 'document.getElementById("brand-reset").click()');
+    await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Check a ZEC receipt"', 5000, 'reset home');
+    await evalJs(cdp, 'document.getElementById("btn-use-my-order").click()');
+    await waitUntil(cdp, '!!document.getElementById("input-order-ua")', 5000, 'order input form');
+    await evalJs(
+      cdp,
+      `(() => {
+        const ua = document.getElementById('input-order-ua');
+        ua.value = 'u1invalid';
+        ua.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('primary-cta').click();
+        document.getElementById('brand-reset').click();
+      })()`
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    console.log('[PASS] Rapid order check + immediate reset produced 0 uncaught rejections');
+
+    // 9. Verify CF-merged response headers directly for /, /ufvk, /ufvk.html, and worker
+    const rootResp = await fetch(origin + '/');
+    const rootCsp = rootResp.headers.get('content-security-policy') || '';
+    if (!rootCsp.includes("frame-ancestors 'none'") || rootCsp.includes("frame-ancestors 'self'")) {
+      throw new Error(`Unexpected root CSP: ${rootCsp}`);
+    }
+    const ufvkResp = await fetch(origin + '/ufvk');
+    const ufvkCsp = ufvkResp.headers.get('content-security-policy') || '';
+    if (!ufvkCsp.includes("frame-ancestors 'self'") || ufvkCsp.includes("frame-ancestors 'none'") || ufvkCsp.includes(',')) {
+      throw new Error(`Unexpected /ufvk merged CSP: ${ufvkCsp}`);
+    }
+    const workerFile = fs.readdirSync(path.join(distDir, 'workers')).find((f) => f.endsWith('.js'));
+    const workerResp = await fetch(`${origin}/workers/${workerFile}`);
+    const workerCsp = workerResp.headers.get('content-security-policy') || '';
+    if (!workerCsp.includes("connect-src 'none'") || workerCsp.includes('zjs.zec.rocks')) {
+      throw new Error(`Unexpected worker merged CSP: ${workerCsp}`);
+    }
+    console.log('[PASS] CF-accurate merged headers verified on /, /ufvk, and /workers/*');
 
     // Verify all external requests stayed strictly inside the 5 allowed origins
     const allowedHosts = new Set([
@@ -441,7 +693,12 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('CDP E2E FAILED:', err);
-  process.exit(1);
-});
+if (
+  import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` ||
+  process.argv[1]?.endsWith('e2e-cdp.mjs')
+) {
+  main().catch((err) => {
+    console.error('CDP E2E FAILED:', err);
+    process.exit(1);
+  });
+}

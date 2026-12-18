@@ -3,8 +3,8 @@
  * https://github.com/zcash/zcash-test-vectors (MIT License)
  * Commit: 6a879331667069e13b206aef42d8713fc9011ecf
  *
- * Only public address / public viewing key / public F4Jumble columns are stored.
- * Zero seeds or spending keys are included.
+ * Only public address and public F4Jumble columns are stored.
+ * Zero seeds, spending keys, or viewing key columns are included.
  */
 
 export const ZCASH_TEST_VECTORS_COMMIT = '6a879331667069e13b206aef42d8713fc9011ecf';
@@ -19,10 +19,6 @@ export const PUBLIC_ORCHARD_UA =
 
 export const PUBLIC_ORCHARD_UA_SHA256 =
   '028bcc3bdf5a692e8b04f37c93211a6c6fe75db429ec1dc4deafdabf1915fb1b';
-
-/** unified_full_viewing_keys.json row [11][5]: public UFVK containing 00, 02, 03, and unknown item */
-export const PUBLIC_TEST_UFVK =
-  'uview1qtdjghnl06nh4tuypvextrazr9uxes52h64wgh7xkwpf5ahvugkaevdswnryh83fwevdwr905f9gqgm7vx70q7p8grl6cj99zmhjmn7phge5qmp97fy04544kcey9m48yyrdqakl86azp44jmweyn9yy70qhjp0rdyq0j34umhahesy6tsu78syu2s92gwcgexkk53qktsk4cuk85maezc0xqrx2ky779mgx047206wnq9vs4jvquf6z79v4d86x0hn2gfj3pe7nhusw5n4ryq3u4urs2k9d0y4lnhxzrdvhsgext5vc26fgt7zpr67vgdn9rlgnv9mkcnnj8pcxe70z4ktvef7mfp235frwavsp49pf0gcz0yxjhdgw3tf9l2eq6pm3vch44xtu3nsdwr6nfuus7887r2hdfrsny40sjx74cc5k500x009q0gv222af5plg7acngnc96apy696q3fyr34zgk6lfey0948tkrkn7cyr6v5e8';
 
 /** Public sample BNB Chain order account: PancakeSwap V2 ZEC/WBNB pair contract (never a payment target) */
 export const PUBLIC_SAMPLE_BSC_ACCOUNT = '0xfcb75a61c89634b38983ee366810804a4d760d0e';

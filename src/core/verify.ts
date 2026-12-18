@@ -5,7 +5,7 @@ import {
   equalBytes,
   wipeBytes,
 } from './bytes.js';
-import { computeBscQuote } from './bsc-rpc.js';
+import { computeBscQuote, isBscFreshForIssuance } from './bsc-rpc.js';
 import {
   ackSigningMessage,
   computeK,
@@ -29,10 +29,13 @@ import {
   type ParsedReceipt,
   type ZecSealReceipt,
 } from './receipt.js';
+import { isZcashFreshForIssuance } from './zcash-rpc.js';
 import { inspectZip316 } from './zip316.js';
 import {
   buildZs1Memo,
   formatZip321SinglePaymentUri,
+  inspectZip302MemoBytes,
+  MAX_ZIP302_MEMO_BYTES,
   padMemoTo512,
   parseZecAmountToZatoshi,
   parseZip321Uri,
@@ -40,6 +43,23 @@ import {
 } from './zip321.js';
 
 export const REQUEST_EXPIRY_WINDOW_SEC = 600n;
+
+export function checkIssuanceFreshness(
+  zTime: bigint,
+  bBlockTime: bigint,
+  nowSec: bigint = BigInt(Math.floor(Date.now() / 1000))
+): { ok: true } | { ok: false; reason: string } {
+  if (!isZcashFreshForIssuance(zTime, nowSec)) {
+    return { ok: false, reason: 'Zcash block timestamp is outside issuance freshness window.' };
+  }
+  if (!isBscFreshForIssuance(bBlockTime, nowSec)) {
+    return { ok: false, reason: 'BSC block timestamp is outside issuance freshness window.' };
+  }
+  if (isRequestExpired(bBlockTime, nowSec)) {
+    return { ok: false, reason: 'Request expired. Create a new request.' };
+  }
+  return { ok: true };
+}
 
 export interface IssueReceiptParams {
   mode: ReceiptMode;
@@ -50,6 +70,8 @@ export interface IssueReceiptParams {
   agreedZatoshi?: bigint;
   zData: ZPublicData;
   bData: BPublicData;
+  /** Wall-clock UTC seconds used to enforce Z/B issuance freshness and 600s expiry right before signing */
+  nowSec?: bigint | number;
   customRng?: (n: number) => Uint8Array;
 }
 
@@ -89,6 +111,14 @@ export function issueReceipt(params: IssueReceiptParams): IssuedReceiptBundle {
     if (params.agreedZatoshi === undefined || params.agreedZatoshi !== zZatoshi) {
       throw new Error('The agreed amount differs from the pool reference.');
     }
+  }
+
+  // Re-check Z and B issuance freshness + 600s request expiry right before generating keys or signing
+  const nowSec =
+    params.nowSec !== undefined ? BigInt(params.nowSec) : BigInt(Math.floor(Date.now() / 1000));
+  const freshness = checkIssuanceFreshness(params.zData.time, params.bData.blockTime, nowSec);
+  if (!freshness.ok) {
+    throw new Error(freshness.reason);
   }
 
   const zBytes = serializeZ(params.zData);
@@ -230,6 +260,7 @@ export function compareSavedReference(parsed: ParsedReceipt, savedReferenceInput
 
 export interface PrivateDetailCheckResult {
   ok: boolean;
+  failureKind?: 'reference' | 'details';
   reason?: string;
   zZatoshi?: bigint;
   usdReference?: string;
@@ -237,6 +268,8 @@ export interface PrivateDetailCheckResult {
 
 /**
  * Full private order detail comparison (Holding Scenario 3 in §2.5):
+ * If any non-empty separate savedReference is supplied alongside private details,
+ * validates savedReference FIRST and immediately rejects on mismatch or malformed format.
  * Reconstructs salt, UA, and z from the original payment URI, checks exact B-block quote,
  * recomputes K and M, and verifies exact match with the receipt.
  */
@@ -244,30 +277,53 @@ export function comparePrivateOrderDetails(
   parsed: ParsedReceipt,
   originalUri: string,
   originalBscAccount: string,
-  originalWWei: bigint
+  originalWWei: bigint,
+  savedReference?: string
 ): PrivateDetailCheckResult {
+  if (savedReference !== undefined && savedReference.trim().length > 0) {
+    const refCmp = compareSavedReference(parsed, savedReference);
+    if (refCmp.status !== 'match') {
+      return {
+        ok: false,
+        failureKind: 'reference',
+        reason:
+          refCmp.status === 'invalid_format'
+            ? 'Saved memo reference has an invalid format'
+            : 'Saved memo reference does not match receipt',
+      };
+    }
+  }
+
   const uriRes = parseZip321Uri(originalUri);
   if (!uriRes.ok) {
-    return { ok: false, reason: uriRes.message };
+    return { ok: false, failureKind: 'details', reason: uriRes.message };
   }
   try {
     parseBscAccountToBytes(originalBscAccount);
   } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : 'Invalid BSC account' };
+    return {
+      ok: false,
+      failureKind: 'details',
+      reason: err instanceof Error ? err.message : 'Invalid BSC account',
+    };
   }
 
   // Verify the memo's M matches receipt M
   if (!equalBytes(uriRes.memo.m, parsed.mBytes)) {
-    return { ok: false, reason: 'URI memo reference M does not match receipt' };
+    return { ok: false, failureKind: 'details', reason: 'URI memo reference M does not match receipt' };
   }
 
   // Recompute quote at the recorded block B (never today's price)
   const quote = computeBscQuote(parsed.bData, originalWWei);
   if (!quote.ok) {
-    return { ok: false, reason: quote.reason };
+    return { ok: false, failureKind: 'details', reason: quote.reason };
   }
   if (quote.zZatoshi !== uriRes.zatoshi) {
-    return { ok: false, reason: 'URI ZEC amount differs from recorded block pool calculation' };
+    return {
+      ok: false,
+      failureKind: 'details',
+      reason: 'URI ZEC amount differs from recorded block pool calculation',
+    };
   }
 
   // Recompute K and M from restored private inputs
@@ -279,7 +335,11 @@ export function comparePrivateOrderDetails(
     ua: uriRes.address,
   });
   if (!equalBytes(recomputedK, parsed.kBytes)) {
-    return { ok: false, reason: 'Order commitment K does not match private order details' };
+    return {
+      ok: false,
+      failureKind: 'details',
+      reason: 'Order commitment K does not match private order details',
+    };
   }
 
   const recomputedM = computeM(
@@ -290,7 +350,7 @@ export function comparePrivateOrderDetails(
     recomputedK
   );
   if (!equalBytes(recomputedM, parsed.mBytes)) {
-    return { ok: false, reason: 'Recomputed M does not match receipt' };
+    return { ok: false, failureKind: 'details', reason: 'Recomputed M does not match receipt' };
   }
 
   return {
@@ -349,18 +409,25 @@ export function signMerchantAcknowledgment(params: SignAckParams): SignedAckResu
     throw new Error('The wallet entry differs from this order.');
   }
 
-  // Exact 512-byte ZIP-302 comparison against wallet memo
-  let walletMemoParsed;
-  let expectedMemoParsed;
-  try {
-    walletMemoParsed = parseZs1MemoTextStrict(params.walletMemoText.trim());
-    expectedMemoParsed = parseZs1MemoTextStrict(params.expectedMemoText);
-  } catch {
+  // Exact 512-byte ZIP-302 comparison on raw UTF-8 bytes: NEVER trim whitespace/newlines;
+  // allow ONLY trailing 0x00 NUL padding per ZIP-302 before touching the signing key.
+  const walletRawBytes = new TextEncoder().encode(params.walletMemoText);
+  const expectedRawBytes = new TextEncoder().encode(params.expectedMemoText);
+  if (walletRawBytes.length === 0 || walletRawBytes.length > MAX_ZIP302_MEMO_BYTES) {
+    throw new Error('The wallet entry differs from this order.');
+  }
+  if (expectedRawBytes.length === 0 || expectedRawBytes.length > MAX_ZIP302_MEMO_BYTES) {
     throw new Error('The wallet entry differs from this order.');
   }
 
-  const walletPadded = padMemoTo512(new TextEncoder().encode(walletMemoParsed.memoText));
-  const expectedPadded = padMemoTo512(new TextEncoder().encode(expectedMemoParsed.memoText));
+  const walletInspected = inspectZip302MemoBytes(walletRawBytes);
+  const expectedInspected = inspectZip302MemoBytes(expectedRawBytes);
+  if (walletInspected.kind !== 'zs1' || expectedInspected.kind !== 'zs1') {
+    throw new Error('The wallet entry differs from this order.');
+  }
+
+  const walletPadded = padMemoTo512(walletRawBytes);
+  const expectedPadded = padMemoTo512(expectedRawBytes);
   if (!equalBytes(walletPadded, expectedPadded)) {
     throw new Error('The wallet entry differs from this order.');
   }

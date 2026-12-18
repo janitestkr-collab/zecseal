@@ -30,7 +30,7 @@ export type WorkerRequest =
       bHex: string;
     }
   | { id: number; type: 'get_order_uri'; nowSec: number }
-  | { id: number; type: 'verify_local'; receiptJson: string }
+  | { id: number; type: 'verify_local'; receiptJson?: string; receiptBytes?: Uint8Array }
   | { id: number; type: 'compare_reference'; receiptJson: string; savedReference: string }
   | {
       id: number;
@@ -39,6 +39,7 @@ export type WorkerRequest =
       originalUri: string;
       bscAccount: string;
       wWeiStr: string;
+      savedReference?: string;
     }
   | { id: number; type: 'check_sample_details'; receiptJson: string; mutateAmountByOneZat: boolean }
   | { id: number; type: 'tamper_one_byte'; receiptJson: string }
@@ -76,8 +77,8 @@ function wipeHeldState(): void {
   }
 }
 
-function summarizeParsed(receiptJson: string) {
-  const res = verifyReceiptLocal(receiptJson);
+function summarizeParsed(receiptInput: string | Uint8Array) {
+  const res = verifyReceiptLocal(receiptInput);
   if (!res.ok || !res.parsed) {
     return {
       ok: false as const,
@@ -139,6 +140,7 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
           agreedZatoshi,
           zData,
           bData,
+          nowSec: BigInt(Math.floor(Date.now() / 1000)),
         });
 
         heldState = {
@@ -189,7 +191,8 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
       }
 
       case 'verify_local': {
-        const summary = summarizeParsed(req.receiptJson);
+        const input = req.receiptBytes !== undefined ? req.receiptBytes : (req.receiptJson ?? '');
+        const summary = summarizeParsed(input);
         self.postMessage({ id: req.id, ok: true, data: summary });
         return;
       }
@@ -224,13 +227,15 @@ self.addEventListener('message', (event: MessageEvent<WorkerRequest>) => {
           local.parsed,
           req.originalUri,
           req.bscAccount,
-          wWei
+          wWei,
+          req.savedReference
         );
         self.postMessage({
           id: req.id,
           ok: true,
           data: {
             ok: cmp.ok,
+            failureKind: cmp.failureKind,
             reason: cmp.reason,
             zZatoshiStr: cmp.zZatoshi?.toString(),
             usdReference: cmp.usdReference,

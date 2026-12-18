@@ -7,6 +7,7 @@ const FORBIDDEN_PATTERNS = [
   { name: 'rhea-adapter', regex: /@rhea-finance\/zcash-wallet-adapter|rhea-finance/i },
   { name: 'windows-abs-path', regex: /[CF]:\\(?:Users|AutonomousWork)/i },
   { name: 'private-seed-literal', regex: /000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f/i },
+  { name: 'hardcoded-ufvk-literal', regex: /\buview(?:test)?1[023456789acdefghjklmnpqrstuvwxyz]{40,}\b/i },
 ];
 
 function walkFiles(dir, ignoreDirs = new Set(['node_modules', '.git', '.test-dist'])) {
@@ -60,15 +61,40 @@ export function runLicenseAndBundleAudit() {
     }
   }
   const notices = fs.readFileSync(path.join(rootDir, 'THIRD-PARTY-NOTICES.md'), 'utf8');
-  for (const requiredNotice of ['@noir-wallet/sdk', '@noble/curves', '@noble/hashes', 'bs58', 'base-x', 'zcash-test-vectors']) {
+  for (const requiredNotice of [
+    '@noir-wallet/sdk',
+    '@noble/curves',
+    '@noble/hashes',
+    'bs58',
+    'base-x',
+    'zcash-test-vectors',
+    'Copyright (c) 2018-2021 The Electric Coin Company',
+  ]) {
     if (!notices.includes(requiredNotice)) {
-      errors.push(`THIRD-PARTY-NOTICES.md missing attribution for ${requiredNotice}`);
+      errors.push(`THIRD-PARTY-NOTICES.md missing required attribution: ${requiredNotice}`);
     }
   }
+  if (/unified_full_viewing_keys/i.test(notices)) {
+    errors.push('THIRD-PARTY-NOTICES.md must not reference removed unified_full_viewing_keys vector');
+  }
 
-  // 4. Check built dist/ for sourcemaps, Rhea, forbidden paths, seeds, or unresolved CSP placeholders
+  // 4. Check built dist/ for LICENSE, THIRD-PARTY-NOTICES.md, sourcemaps, Rhea, forbidden paths, seeds, or unresolved CSP placeholders
   const distDir = path.join(rootDir, 'dist');
-  if (fs.existsSync(distDir)) {
+  if (!fs.existsSync(distDir)) {
+    errors.push('Missing built dist/ directory (run npm run build before audit:licenses)');
+  } else {
+    for (const bundledNotice of ['LICENSE', 'THIRD-PARTY-NOTICES.md']) {
+      const distNoticePath = path.join(distDir, bundledNotice);
+      if (!fs.existsSync(distNoticePath)) {
+        errors.push(`Missing bundled notice file in dist/: ${bundledNotice}`);
+      } else {
+        const rootText = fs.readFileSync(path.join(rootDir, bundledNotice), 'utf8');
+        const distText = fs.readFileSync(distNoticePath, 'utf8');
+        if (rootText !== distText) {
+          errors.push(`dist/${bundledNotice} is out of sync with root ${bundledNotice}`);
+        }
+      }
+    }
     const distFiles = walkFiles(distDir);
     for (const file of distFiles) {
       if (file.endsWith('.map')) {
@@ -80,8 +106,13 @@ export function runLicenseAndBundleAudit() {
           errors.push(`Forbidden pattern (${pat.name}) in dist file: ${path.relative(rootDir, file)}`);
         }
       }
-      if (file.endsWith('_headers') && content.includes('__UFVK_')) {
-        errors.push('Unresolved UFVK CSP hash placeholder in dist/_headers');
+      if (file.endsWith('_headers')) {
+        if (content.includes('__UFVK_')) {
+          errors.push('Unresolved UFVK CSP hash placeholder in dist/_headers');
+        }
+        if (!content.includes('! Content-Security-Policy')) {
+          errors.push('dist/_headers missing "! Content-Security-Policy" detach directive');
+        }
       }
     }
   }

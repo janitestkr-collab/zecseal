@@ -47,9 +47,16 @@ async function main() {
 
   let headers = fs.readFileSync(headersDist, 'utf8');
   headers = headers
-    .replace('__UFVK_SCRIPT_HASH__', scriptHash)
-    .replace('__UFVK_STYLE_HASH__', styleHash);
+    .replaceAll('__UFVK_SCRIPT_HASH__', scriptHash)
+    .replaceAll('__UFVK_STYLE_HASH__', styleHash);
   fs.writeFileSync(headersDist, headers, 'utf8');
+
+  // Bundle MIT LICENSE and THIRD-PARTY-NOTICES.md into dist/ static output
+  fs.copyFileSync(path.join(rootDir, 'LICENSE'), path.join(distDir, 'LICENSE'));
+  fs.copyFileSync(
+    path.join(rootDir, 'THIRD-PARTY-NOTICES.md'),
+    path.join(distDir, 'THIRD-PARTY-NOTICES.md')
+  );
 
   console.log(`Postbuild CSP OK: ufvk.html (${html.length} B), script=${scriptHash}, style=${styleHash}`);
 }
