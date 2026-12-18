@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Inspect a viewing key offline — ZecSeal</title>
+    <style>
+      :root {
+        --paper: #F7F1E8;
+        --ink: #1C1B1A;
+        --body: #4A4741;
+        --hairline: #E1DCD3;
+        --olive: #224228;
+        --clay: #6B443D;
+        --accent: #205DB7;
+        --white: #FFFFFF;
+        --font-body: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--paper);
+        color: var(--ink);
+        font-family: var(--font-body);
+        font-size: 14px;
+        line-height: 1.5;
+        overflow-x: clip;
+      }
+      main {
+        padding: 16px 0 8px;
+      }
+      p.warn {
+        margin: 0 0 12px;
+        color: var(--body);
+        font-size: 14px;
+      }
+      label {
+        display: block;
+        margin-bottom: 6px;
+        font-size: 14px;
+        color: var(--ink);
+      }
+      textarea {
+        width: 100%;
+        min-height: 76px;
+        padding: 10px 12px;
+        border: 1px solid var(--hairline);
+        border-radius: 10px;
+        background: var(--paper);
+        color: var(--ink);
+        font-family: var(--font-body);
+        font-size: 14px;
+        resize: vertical;
+      }
+      textarea:focus-visible, button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-top: 12px;
+        align-items: center;
+      }
+      button {
+        font-family: var(--font-body);
+        font-size: 14px;
+        cursor: pointer;
+        min-height: 44px;
+        min-width: 44px;
+        padding: 8px 16px;
+        border-radius: 999px;
+      }
+      button.primary {
+        border: 1px solid var(--accent);
+        background: var(--accent);
+        color: var(--white);
+        font-weight: 600;
+      }
+      button.quiet {
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--ink);
+        padding: 8px 10px;
+      }
+      button.quiet:hover {
+        text-decoration: underline;
+      }
+      #ufvk-status {
+        margin: 12px 0 6px;
+        font-weight: 600;
+      }
+      #ufvk-status[data-tone="fail"] { color: var(--clay); }
+      #ufvk-status[data-tone="ok"] { color: var(--olive); }
+      ul {
+        margin: 0;
+        padding-left: 18px;
+        color: var(--body);
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="warn">A viewing key can reveal account activity. Use a public test vector here.</p>
+      <label for="ufvk-input">Inspect a viewing key offline</label>
+      <textarea
+        id="ufvk-input"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+        translate="no"
+        placeholder="uview1..."
+      ></textarea>
+      <div class="actions">
+        <button id="ufvk-inspect" type="button" class="primary">Inspect offline</button>
+        <button id="ufvk-vector" type="button" class="quiet">Use public test vector</button>
+        <button id="ufvk-clear" type="button" class="quiet">Clear inspection</button>
+      </div>
+      <p id="ufvk-status" aria-live="polite"></p>
+      <ul id="ufvk-list"></ul>
+    </main>
+    <!-- UFVK_INLINE_BUNDLE -->
+  </body>
+</html>

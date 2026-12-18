@@ -1,0 +1,28 @@
+{
+  "name": "zecseal",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Portable client-side Zcash shielded request and BNB Chain order receipt verifier.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build && node scripts/postbuild-csp.mjs",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test tests/zecseal.test.mjs",
+    "smoke:live": "tsc -p tsconfig.test.json && node scripts/smoke-live.mjs",
+    "e2e": "node scripts/e2e-cdp.mjs",
+    "audit:licenses": "node scripts/check-licenses.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.0",
+    "@noir-wallet/sdk": "2.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.0",
+    "typescript": "5.8.3",
+    "vite": "6.3.5"
+  }
+}

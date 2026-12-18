@@ -1,0 +1,19 @@
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; worker-src 'self'; frame-src 'self'; connect-src https://zjs.zec.rocks https://zcashwebrpc.deltarpc.com https://bsc-dataseed.bnbchain.org https://bsc-rpc.publicnode.com https://bscrpc.pancakeswap.finance; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Cache-Control: no-store
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(), accelerometer=(), gyroscope=(), magnetometer=(), clipboard-read=(), clipboard-write=()
+
+/workers/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Cache-Control: no-store
+
+/ufvk.html
+  Content-Security-Policy: default-src 'none'; script-src '__UFVK_SCRIPT_HASH__'; style-src '__UFVK_STYLE_HASH__'; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Cache-Control: no-store
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=()

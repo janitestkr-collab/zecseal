@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.test-dist/
+.wrangler/
+.hallmark/
+*.log
+.DS_Store

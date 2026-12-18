@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      name="description"
+      content="Match a shielded Zcash payment request to a BNB Chain order without sharing wallet history."
+    />
+    <title>ZecSeal: Check a ZEC receipt</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="./src/ui/styles.css" />
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="site-header">
+        <button id="brand-reset" type="button" class="brand-btn">ZecSeal</button>
+        <button id="header-open-receipt" type="button" class="quiet-action">Open receipt</button>
+      </header>
+
+      <main class="stage-main">
+        <div class="hero-grid">
+          <div class="copy-col">
+            <h1 id="hero-title" class="hero-title" tabindex="-1">Check a ZEC receipt</h1>
+            <p id="hero-description" class="hero-description">
+              Match a shielded payment request to a BNB Chain order.
+            </p>
+            <p id="detail-status" class="detail-status-line" aria-live="polite" hidden></p>
+            <p id="inline-error" class="inline-error" role="alert" hidden></p>
+            <p id="inline-note" class="inline-note" hidden></p>
+
+            <section id="work-panel" class="work-panel" aria-label="Receipt controls" hidden></section>
+
+            <div class="action-row">
+              <button id="primary-cta" type="button" class="primary-cta">
+                Create a sample receipt
+              </button>
+              <div id="secondary-links" class="secondary-links">
+                <button id="initial-use-order" type="button" class="quiet-action">
+                  Use my order
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="seal-col">
+            <div id="seal-frame" class="seal-frame"></div>
+          </div>
+        </div>
+
+        <section id="disclosure-area" class="disclosure-area" aria-live="polite" hidden></section>
+
+        <input
+          id="hidden-file-input"
+          class="sr-only"
+          type="file"
+          accept="application/json,.json"
+          aria-label="Choose a ZecSeal JSON file"
+        />
+        <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+      </main>
+
+      <footer class="site-footer">
+        <button id="footer-how" type="button" class="quiet-action quiet-action-muted">
+          How it works
+        </button>
+        <button id="footer-privacy" type="button" class="quiet-action quiet-action-muted">
+          Privacy
+        </button>
+      </footer>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
