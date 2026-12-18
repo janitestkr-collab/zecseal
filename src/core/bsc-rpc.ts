@@ -1,5 +1,5 @@
 import { bytesToUtf8Strict, equalBytes, hexToBytesStrict, isStrictLowerHex } from './bytes.js';
-import { serializeB, type BPublicData } from './crypto.js';
+import { deserializeB, serializeB, type BPublicData } from './crypto.js';
 import type { FetchLike } from './zcash-rpc.js';
 
 export const BSC_ALLOWED_ORIGINS = [
@@ -300,6 +300,28 @@ export interface JsonRpcResponseItem {
   error?: { code: number; message: string };
 }
 
+async function readResponseTextWithAbort(res: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('BSC RPC body read aborted');
+  }
+  return await new Promise<string>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('BSC RPC body read aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    res.text().then(
+      (text) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(text);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function postJsonRpcOnce(
   origin: BscAllowedOrigin,
   payload: JsonRpcRequestItem | JsonRpcRequestItem[],
@@ -312,7 +334,7 @@ async function postJsonRpcOnce(
   if (signal) {
     if (signal.aborted) {
       clearTimeout(timeoutId);
-      throw new Error('Request aborted');
+      throw new BscRpcError('transport', 'Request aborted');
     }
     signal.addEventListener('abort', onParentAbort, { once: true });
   }
@@ -338,12 +360,40 @@ async function postJsonRpcOnce(
       const isTransient = res.status === 408 || res.status === 429 || (res.status >= 500 && res.status <= 599);
       throw new BscRpcError(isTransient ? 'transport' : 'format', `BSC RPC HTTP ${res.status}`);
     }
+    if (typeof res.text === 'function') {
+      let bodyText: string;
+      try {
+        bodyText = await readResponseTextWithAbort(res, controller.signal);
+      } catch (err) {
+        if (signal?.aborted) {
+          throw new BscRpcError('transport', 'Request aborted');
+        }
+        throw new BscRpcError(
+          'transport',
+          err instanceof Error ? `BSC RPC body stream failed: ${err.message}` : 'BSC RPC body stream failed'
+        );
+      }
+      if (signal?.aborted) {
+        throw new BscRpcError('transport', 'Request aborted');
+      }
+      try {
+        return JSON.parse(bodyText);
+      } catch (err) {
+        throw new BscRpcError(
+          'format',
+          err instanceof Error ? `Invalid BSC JSON-RPC response: ${err.message}` : 'Invalid BSC JSON-RPC response'
+        );
+      }
+    }
     try {
       return await res.json();
     } catch (err) {
+      if (err instanceof SyntaxError) {
+        throw new BscRpcError('format', `Invalid BSC JSON-RPC response: ${err.message}`);
+      }
       throw new BscRpcError(
-        'format',
-        err instanceof Error ? `Invalid BSC JSON-RPC response: ${err.message}` : 'Invalid BSC JSON-RPC response'
+        'transport',
+        err instanceof Error ? `BSC RPC body stream failed: ${err.message}` : 'BSC RPC body stream failed'
       );
     }
   } finally {
@@ -353,22 +403,42 @@ async function postJsonRpcOnce(
 }
 
 function classifyJsonRpcItemError(code: number, message: string): BscRpcErrorCategory {
-  if (/missing trie node|state.*not available|pruned|header not found|block not found|unknown block|historical|archive|distance to target block/i.test(message)) {
-    return 'historical_unavailable';
-  }
-  if (code === -32005 || /rate limit|too many requests|timeout|temporarily unavailable|busy|try again/i.test(message)) {
-    return 'transport';
-  }
-  if (code === -32600 || code === -32601 || code === -32602 || code === -32700) {
+  // Never treat generic EVM execution reverts as missing historical archival state
+  if (/execution reverted|vm execution error|invalid opcode/i.test(message)) {
     return 'format';
   }
-  return 'historical_unavailable';
+  if (
+    /missing trie node|state(?:\s+is)?\s+not available|state\s+pruned|trie\s+node.*not\s+found|header not found|block not found|unknown block|historical state.*not available|archive node|distance to target block|\bpruned\b/i.test(
+      message
+    )
+  ) {
+    return 'historical_unavailable';
+  }
+  if (
+    code === -32005 ||
+    /rate limit|too many requests|timeout|temporarily unavailable|busy|try again/i.test(message)
+  ) {
+    return 'transport';
+  }
+  return 'format';
+}
+
+function pickPrioritizedError(errors: readonly BscRpcError[]): BscRpcError {
+  for (const cat of ['conflict', 'format', 'historical_unavailable', 'transport'] as const) {
+    const found = errors.find((e) => e.category === cat);
+    if (found) return found;
+  }
+  return errors[0]!;
 }
 
 export async function callBscJsonRpcBatch(
   origin: string,
   requests: readonly JsonRpcRequestItem[],
-  options?: { fetchFn?: FetchLike; signal?: AbortSignal }
+  options?: {
+    fetchFn?: FetchLike;
+    signal?: AbortSignal;
+    validatePartialResults?: (partialResults: Map<number, unknown>) => void;
+  }
 ): Promise<Map<number, unknown>> {
   const safeOrigin = assertAllowedBscOrigin(origin);
   const fetchFn = options?.fetchFn ?? globalThis.fetch;
@@ -384,35 +454,60 @@ export async function callBscJsonRpcBatch(
       const body = requests.length === 1 ? requests[0]! : [...requests];
       const raw = await postJsonRpcOnce(safeOrigin, body, fetchFn, options?.signal);
       const items: JsonRpcResponseItem[] = Array.isArray(raw) ? raw : [raw as JsonRpcResponseItem];
+
+      const results = new Map<number, unknown>();
+      const itemErrors: BscRpcError[] = [];
+      let formatError: BscRpcError | null = null;
+      const seenIds = new Set<number>();
+
       if (items.length !== requests.length) {
-        throw new BscRpcError(
+        formatError = new BscRpcError(
           'format',
           `JSON-RPC batch length mismatch: expected ${requests.length}, got ${items.length}`
         );
       }
-      const results = new Map<number, unknown>();
+
       for (const item of items) {
         if (!item || typeof item !== 'object') {
-          throw new BscRpcError('format', 'Invalid JSON-RPC response item');
+          formatError ??= new BscRpcError('format', 'Invalid JSON-RPC response item');
+          continue;
         }
         if (item.jsonrpc !== '2.0') {
-          throw new BscRpcError('format', 'Invalid JSON-RPC version');
+          formatError ??= new BscRpcError('format', 'Invalid JSON-RPC version');
+          continue;
         }
         if (typeof item.id !== 'number' || !expectedIds.has(item.id)) {
-          throw new BscRpcError('format', 'Unexpected JSON-RPC response id');
+          formatError ??= new BscRpcError('format', 'Unexpected JSON-RPC response id');
+          continue;
         }
-        if (results.has(item.id)) {
-          throw new BscRpcError('format', `Duplicate JSON-RPC response id ${item.id}`);
+        if (seenIds.has(item.id)) {
+          formatError ??= new BscRpcError('format', `Duplicate JSON-RPC response id ${item.id}`);
+          continue;
         }
+        seenIds.add(item.id);
         if (item.error) {
           const msg = typeof item.error.message === 'string' ? item.error.message : 'RPC error';
           const cat = classifyJsonRpcItemError(item.error.code, msg);
-          throw new BscRpcError(cat, `BSC RPC error (${item.error.code}): ${msg}`);
+          itemErrors.push(new BscRpcError(cat, `BSC RPC error (${item.error.code}): ${msg}`));
+          continue;
         }
         if (!('result' in item)) {
-          throw new BscRpcError('format', 'Missing JSON-RPC result field');
+          formatError ??= new BscRpcError('format', 'Missing JSON-RPC result field');
+          continue;
         }
         results.set(item.id, item.result);
+      }
+
+      // Inspect every already-received result for consistency conflicts BEFORE throwing any fetch/item error
+      if (options?.validatePartialResults && results.size > 0) {
+        options.validatePartialResults(results);
+      }
+
+      if (formatError) {
+        throw formatError;
+      }
+      if (itemErrors.length > 0) {
+        throw pickPrioritizedError(itemErrors);
       }
       if (results.size !== expectedIds.size) {
         throw new BscRpcError('format', 'Missing JSON-RPC response id(s)');
@@ -469,31 +564,214 @@ export interface BscProviderObservation {
   bBytes: Uint8Array;
 }
 
+function assertNonEmptyCallHex(id: number, v: unknown): string {
+  if (typeof v !== 'string' || v === '0x') {
+    throw new BscRpcError('conflict', `Empty or invalid eth_call result for call ${id}`);
+  }
+  return v;
+}
+
+function validatePartialCallResults(
+  partial: Map<number, unknown>,
+  blockTimestamp: bigint,
+  expectedBData?: BPublicData
+): void {
+  let firstFormatError: BscRpcError | null = null;
+  const check = (fn: () => void): void => {
+    try {
+      fn();
+    } catch (err) {
+      if (isBscConflictError(err)) throw err;
+      firstFormatError ??=
+        err instanceof BscRpcError
+          ? err
+          : new BscRpcError('format', err instanceof Error ? err.message : 'Invalid BSC ABI result');
+    }
+  };
+
+  if (partial.has(10)) {
+    check(() => {
+      const zecSymbol = decodeAbiString(assertNonEmptyCallHex(10, partial.get(10)));
+      if (zecSymbol !== 'ZEC') {
+        throw new BscRpcError('conflict', `Unexpected ZEC symbol "${zecSymbol}"`);
+      }
+    });
+  }
+  if (partial.has(11)) {
+    check(() => {
+      const zecDecimals = decodeAbiUint(assertNonEmptyCallHex(11, partial.get(11)), 8);
+      if (zecDecimals !== 18n) {
+        throw new BscRpcError('conflict', `Unexpected ZEC decimals ${zecDecimals}`);
+      }
+    });
+  }
+  if (partial.has(12)) {
+    check(() => {
+      const totalSupply = decodeAbiUint(assertNonEmptyCallHex(12, partial.get(12)), 256);
+      if (totalSupply <= 0n) {
+        throw new BscRpcError('conflict', 'ZEC totalSupply must be positive');
+      }
+      if (expectedBData && totalSupply !== expectedBData.totalSupply) {
+        throw new BscRpcError('conflict', 'ZEC totalSupply conflicts with expected receipt B');
+      }
+    });
+  }
+  if (partial.has(13)) {
+    check(() => {
+      const wbnbDecimals = decodeAbiUint(assertNonEmptyCallHex(13, partial.get(13)), 8);
+      if (wbnbDecimals !== 18n) {
+        throw new BscRpcError('conflict', `Unexpected WBNB decimals ${wbnbDecimals}`);
+      }
+    });
+  }
+  if (partial.has(14)) {
+    check(() => {
+      const factoryPair = decodeAbiAddress(assertNonEmptyCallHex(14, partial.get(14)));
+      if (factoryPair !== BSC_CONTRACTS.pair) {
+        throw new BscRpcError('conflict', `Factory getPair mismatch: ${factoryPair}`);
+      }
+    });
+  }
+  if (partial.has(15)) {
+    check(() => {
+      const pairFactory = decodeAbiAddress(assertNonEmptyCallHex(15, partial.get(15)));
+      if (pairFactory !== BSC_CONTRACTS.factory) {
+        throw new BscRpcError('conflict', `Pair factory mismatch: ${pairFactory}`);
+      }
+    });
+  }
+  let token0: string | undefined;
+  let token1: string | undefined;
+  if (partial.has(16)) {
+    check(() => {
+      token0 = decodeAbiAddress(assertNonEmptyCallHex(16, partial.get(16)));
+      if (token0 !== BSC_CONTRACTS.zec && token0 !== BSC_CONTRACTS.wbnb) {
+        throw new BscRpcError('conflict', `Unexpected pair token0: ${token0}`);
+      }
+    });
+  }
+  if (partial.has(17)) {
+    check(() => {
+      token1 = decodeAbiAddress(assertNonEmptyCallHex(17, partial.get(17)));
+      if (token1 !== BSC_CONTRACTS.zec && token1 !== BSC_CONTRACTS.wbnb) {
+        throw new BscRpcError('conflict', `Unexpected pair token1: ${token1}`);
+      }
+    });
+  }
+  if (token0 !== undefined && token1 !== undefined && token0 === token1) {
+    throw new BscRpcError('conflict', `Unexpected duplicate pair tokens: ${token0}, ${token1}`);
+  }
+  if (partial.has(18)) {
+    check(() => {
+      const { r0, r1, tp } = decodeAbiReserves(assertNonEmptyCallHex(18, partial.get(18)));
+      if (r0 <= 0n || r1 <= 0n) {
+        throw new BscRpcError('conflict', 'Zero pair reserve');
+      }
+      if (expectedBData && token0 !== undefined && token1 !== undefined) {
+        const rz = token0 === BSC_CONTRACTS.zec ? r0 : r1;
+        const rw = token0 === BSC_CONTRACTS.zec ? r1 : r0;
+        if (rz !== expectedBData.rz || rw !== expectedBData.rw || tp !== expectedBData.tp) {
+          throw new BscRpcError('conflict', 'Pair reserves conflict with expected receipt B');
+        }
+      }
+    });
+  }
+  if (partial.has(19)) {
+    check(() => {
+      const feedDesc = decodeAbiString(assertNonEmptyCallHex(19, partial.get(19)));
+      if (feedDesc !== 'BNB / USD') {
+        throw new BscRpcError('conflict', `Unexpected Chainlink description "${feedDesc}"`);
+      }
+    });
+  }
+  if (partial.has(20)) {
+    check(() => {
+      const feedDecimals = decodeAbiUint(assertNonEmptyCallHex(20, partial.get(20)), 8);
+      if (feedDecimals !== 8n) {
+        throw new BscRpcError('conflict', `Unexpected Chainlink decimals ${feedDecimals}`);
+      }
+    });
+  }
+  if (partial.has(21)) {
+    check(() => {
+      const round = decodeAbiLatestRoundData(assertNonEmptyCallHex(21, partial.get(21)));
+      if (round.roundId <= 0n || round.answer <= 0n) {
+        throw new BscRpcError('conflict', 'Invalid Chainlink roundId or non-positive answer');
+      }
+      if (round.startedAt <= 0n || round.startedAt > round.updatedAt || round.updatedAt > blockTimestamp) {
+        throw new BscRpcError('conflict', 'Invalid Chainlink timestamps relative to block timestamp');
+      }
+      if (
+        expectedBData &&
+        (round.roundId !== expectedBData.roundId ||
+          round.answer !== expectedBData.answer ||
+          round.startedAt !== expectedBData.startedAt ||
+          round.updatedAt !== expectedBData.updatedAt ||
+          round.answeredInRound !== expectedBData.answeredInRound)
+      ) {
+        throw new BscRpcError('conflict', 'Chainlink round data conflicts with expected receipt B');
+      }
+    });
+  }
+
+  if (firstFormatError) {
+    throw firstFormatError;
+  }
+}
+
 /**
  * Reads the exact 12 pinned contract values at a fixed block tag on one BSC provider,
  * plus pre- and post-read block hash verification.
+ * Validates EVERY already-received result immediately (including partial batches) so a
+ * consistency conflict is NEVER masked by a subsequent transport or historical-missing error.
  */
 export async function fetchBscAtBlock(
   origin: BscAllowedOrigin,
   blockNumber: bigint,
-  options?: { fetchFn?: FetchLike; signal?: AbortSignal }
+  options?: { fetchFn?: FetchLike; signal?: AbortSignal; expectedBData?: BPublicData }
 ): Promise<BscProviderObservation> {
   const tag = '0x' + blockNumber.toString(16);
+  const expectedBData = options?.expectedBData;
 
-  // Batch 1: chainId + initial block header
+  // Batch 1: chainId + initial block header (validate chainId & header on partial results first!)
   const headMap = await callBscJsonRpcBatch(
     origin,
     [
       { jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] },
       { jsonrpc: '2.0', id: 2, method: 'eth_getBlockByNumber', params: [tag, false] },
     ],
-    options
+    {
+      ...options,
+      validatePartialResults: (partial) => {
+        if (partial.has(1)) {
+          const cid = decodeHexQuantity(partial.get(1));
+          if (cid !== BSC_CHAIN_ID) {
+            throw new BscRpcError('conflict', `Wrong BSC chainId: ${cid.toString()}`);
+          }
+        }
+        if (partial.has(2) && partial.get(2) !== null) {
+          const hdr = parseBlockHeader(partial.get(2), blockNumber);
+          if (
+            expectedBData &&
+            (!equalBytes(hdr.hashBytes, expectedBData.blockHash) || hdr.timestamp !== expectedBData.blockTime)
+          ) {
+            throw new BscRpcError('conflict', 'BSC block header conflicts with expected receipt B');
+          }
+        }
+      },
+    }
   );
   const chainId = decodeHexQuantity(headMap.get(1));
   if (chainId !== BSC_CHAIN_ID) {
     throw new BscRpcError('conflict', `Wrong BSC chainId: ${chainId.toString()}`);
   }
   const blockBefore = parseBlockHeader(headMap.get(2), blockNumber);
+  if (
+    expectedBData &&
+    (!equalBytes(blockBefore.hashBytes, expectedBData.blockHash) || blockBefore.timestamp !== expectedBData.blockTime)
+  ) {
+    throw new BscRpcError('conflict', 'BSC block header conflicts with expected receipt B');
+  }
 
   // 12 fixed eth_calls split in batches of 3 (proven reliable across dataseed, PublicNode, PancakeSwap RPC)
   const callGroups: Array<Array<{ id: number; to: string; data: string }>> = [
@@ -529,14 +807,17 @@ export async function fetchBscAtBlock(
         method: 'eth_call',
         params: [{ to: c.to, data: c.data }, tag],
       })),
-      options
-    );
-    for (const c of group) {
-      const v = res.get(c.id);
-      if (typeof v !== 'string' || v === '0x') {
-        throw new BscRpcError('conflict', `Empty or invalid eth_call result for call ${c.id}`);
+      {
+        ...options,
+        validatePartialResults: (partial) => {
+          validatePartialCallResults(partial, blockBefore.timestamp, expectedBData);
+        },
       }
-      allResults.set(c.id, v);
+    );
+    // Validate every completed batch immediately before sending the next batch
+    validatePartialCallResults(res, blockBefore.timestamp, expectedBData);
+    for (const c of group) {
+      allResults.set(c.id, assertNonEmptyCallHex(c.id, res.get(c.id)));
     }
   }
 
@@ -544,36 +825,25 @@ export async function fetchBscAtBlock(
   const postMap = await callBscJsonRpcBatch(
     origin,
     [{ jsonrpc: '2.0', id: 30, method: 'eth_getBlockByNumber', params: [tag, false] }],
-    options
+    {
+      ...options,
+      validatePartialResults: (partial) => {
+        if (partial.has(30) && partial.get(30) !== null) {
+          const hdr = parseBlockHeader(partial.get(30), blockNumber);
+          if (!equalBytes(blockBefore.hashBytes, hdr.hashBytes)) {
+            throw new BscRpcError('conflict', 'BSC block hash changed during reads');
+          }
+        }
+      },
+    }
   );
   const blockAfter = parseBlockHeader(postMap.get(30), blockNumber);
   if (!equalBytes(blockBefore.hashBytes, blockAfter.hashBytes)) {
     throw new BscRpcError('conflict', 'BSC block hash changed during reads');
   }
 
-  // Validate pinned contracts & normalize token0/token1 reserves by address
-  const zecSymbol = decodeAbiString(allResults.get(10)!);
-  if (zecSymbol !== 'ZEC') throw new BscRpcError('conflict', `Unexpected ZEC symbol "${zecSymbol}"`);
-
-  const zecDecimals = decodeAbiUint(allResults.get(11)!, 8);
-  if (zecDecimals !== 18n) throw new BscRpcError('conflict', `Unexpected ZEC decimals ${zecDecimals}`);
-
+  // Extract already-validated contract values
   const totalSupply = decodeAbiUint(allResults.get(12)!, 256);
-  if (totalSupply <= 0n) throw new BscRpcError('conflict', 'ZEC totalSupply must be positive');
-
-  const wbnbDecimals = decodeAbiUint(allResults.get(13)!, 8);
-  if (wbnbDecimals !== 18n) throw new BscRpcError('conflict', `Unexpected WBNB decimals ${wbnbDecimals}`);
-
-  const factoryPair = decodeAbiAddress(allResults.get(14)!);
-  if (factoryPair !== BSC_CONTRACTS.pair) {
-    throw new BscRpcError('conflict', `Factory getPair mismatch: ${factoryPair}`);
-  }
-
-  const pairFactory = decodeAbiAddress(allResults.get(15)!);
-  if (pairFactory !== BSC_CONTRACTS.factory) {
-    throw new BscRpcError('conflict', `Pair factory mismatch: ${pairFactory}`);
-  }
-
   const token0 = decodeAbiAddress(allResults.get(16)!);
   const token1 = decodeAbiAddress(allResults.get(17)!);
   const { r0, r1, tp } = decodeAbiReserves(allResults.get(18)!);
@@ -589,27 +859,7 @@ export async function fetchBscAtBlock(
   } else {
     throw new BscRpcError('conflict', `Unexpected pair tokens: ${token0}, ${token1}`);
   }
-  if (rz <= 0n || rw <= 0n) {
-    throw new BscRpcError('conflict', 'Zero pair reserve');
-  }
-
-  const feedDesc = decodeAbiString(allResults.get(19)!);
-  if (feedDesc !== 'BNB / USD') {
-    throw new BscRpcError('conflict', `Unexpected Chainlink description "${feedDesc}"`);
-  }
-
-  const feedDecimals = decodeAbiUint(allResults.get(20)!, 8);
-  if (feedDecimals !== 8n) {
-    throw new BscRpcError('conflict', `Unexpected Chainlink decimals ${feedDecimals}`);
-  }
-
   const round = decodeAbiLatestRoundData(allResults.get(21)!);
-  if (round.roundId <= 0n || round.answer <= 0n) {
-    throw new BscRpcError('conflict', 'Invalid Chainlink roundId or non-positive answer');
-  }
-  if (round.startedAt <= 0n || round.startedAt > round.updatedAt || round.updatedAt > blockBefore.timestamp) {
-    throw new BscRpcError('conflict', 'Invalid Chainlink timestamps relative to block timestamp');
-  }
 
   const bData: BPublicData = {
     chainId,
@@ -669,7 +919,17 @@ export async function fetchBscForIssuance(options?: {
           { jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] },
           { jsonrpc: '2.0', id: 2, method: 'eth_blockNumber', params: [] },
         ],
-        options
+        {
+          ...options,
+          validatePartialResults: (partial) => {
+            if (partial.has(1)) {
+              const cid = decodeHexQuantity(partial.get(1));
+              if (cid !== BSC_CHAIN_ID) {
+                throw new BscRpcError('conflict', `Wrong chainId ${cid}`);
+              }
+            }
+          },
+        }
       );
       const chainId = decodeHexQuantity(m.get(1));
       if (chainId !== BSC_CHAIN_ID) {
@@ -790,9 +1050,17 @@ export async function verifyBscHistorical(
 ): Promise<BscConsensusOutcome> {
   const origins = options?.origins ?? BSC_RECHECK_ORIGINS;
   const remainingFallback = BSC_ALLOWED_ORIGINS.find((o) => !origins.includes(o));
+  let expectedBData: BPublicData | undefined;
+  if (expectedBBytes.length === 232) {
+    try {
+      expectedBData = deserializeB(expectedBBytes);
+    } catch {
+      expectedBData = undefined;
+    }
+  }
 
   const obsResults = await Promise.allSettled(
-    origins.map((origin) => fetchBscAtBlock(origin, targetBlockNumber, options))
+    origins.map((origin) => fetchBscAtBlock(origin, targetBlockNumber, { ...options, expectedBData }))
   );
 
   for (const r of obsResults) {

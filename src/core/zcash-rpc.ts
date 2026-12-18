@@ -6,7 +6,7 @@ import {
   isStrictLowerHex,
   reverseBytes,
 } from './bytes.js';
-import { serializeZ, sha256Bytes, type ZPublicData } from './crypto.js';
+import { deserializeZ, serializeZ, sha256Bytes, type ZPublicData } from './crypto.js';
 
 export const ZCASH_ALLOWED_ORIGINS = [
   'https://zjs.zec.rocks',
@@ -597,6 +597,7 @@ export async function fetchZcashAtHeight(
     fetchFn?: FetchLike;
     signal?: AbortSignal;
     expectedLatestHash?: Uint8Array | null;
+    expectedZData?: ZPublicData;
   }
 ): Promise<ZcashProviderObservation> {
   const infoRaw = await callZcashGrpcWeb(origin, 'GetLightdInfo', encodeEmptyRequest(), options);
@@ -606,28 +607,95 @@ export async function fetchZcashAtHeight(
   }
 
   const req = encodeBlockIdRequest(targetHeight);
-  const [blockRaw, treeRaw] = await Promise.all([
+  const [blockSettled, treeSettled] = await Promise.allSettled([
     callZcashGrpcWeb(origin, 'GetBlock', req, options),
     callZcashGrpcWeb(origin, 'GetTreeState', req, options),
   ]);
 
-  const block = decodeCompactBlock(blockRaw);
-  const tree = decodeTreeState(treeRaw);
+  let block: CompactBlockHeader | null = null;
+  let tree: DecodedTreeState | null = null;
+  let decodeError: ZcashRpcError | null = null;
+  const expectedZ = options?.expectedZData;
+  const expectedZHashHex = expectedZ ? bytesToHex(expectedZ.hash) : null;
 
-  if (tree.network !== 'main') {
-    throw new ZcashRpcError('conflict', `Unexpected TreeState.network "${tree.network}"`);
+  // Inspect EVERY already-received response for consistency conflicts BEFORE propagating any fetch error
+  if (blockSettled.status === 'fulfilled') {
+    try {
+      block = decodeCompactBlock(blockSettled.value);
+    } catch (err) {
+      decodeError ??= new ZcashRpcError(
+        'format',
+        err instanceof Error ? err.message : 'Invalid CompactBlock payload'
+      );
+    }
+    if (block) {
+      if (block.height !== targetHeight) {
+        throw new ZcashRpcError('conflict', 'Zcash CompactBlock height mismatch');
+      }
+      if (options?.expectedLatestHash && !equalBytes(options.expectedLatestHash, block.rawHash)) {
+        throw new ZcashRpcError('conflict', 'Latest block hash does not match CompactBlock.hash');
+      }
+      if (expectedZ && expectedZHashHex) {
+        if (block.displayHashHex !== expectedZHashHex || block.time !== expectedZ.time) {
+          throw new ZcashRpcError('conflict', 'CompactBlock conflicts with expected receipt Z');
+        }
+      }
+    }
   }
-  if (block.height !== targetHeight || tree.height !== targetHeight) {
-    throw new ZcashRpcError('conflict', 'Zcash height mismatch between request, block, and tree');
+
+  if (treeSettled.status === 'fulfilled') {
+    try {
+      tree = decodeTreeState(treeSettled.value);
+    } catch (err) {
+      decodeError ??= new ZcashRpcError(
+        'format',
+        err instanceof Error ? err.message : 'Invalid TreeState payload'
+      );
+    }
+    if (tree) {
+      if (tree.network !== 'main') {
+        throw new ZcashRpcError('conflict', `Unexpected TreeState.network "${tree.network}"`);
+      }
+      if (tree.height !== targetHeight) {
+        throw new ZcashRpcError('conflict', 'Zcash TreeState height mismatch');
+      }
+      if (expectedZ && expectedZHashHex) {
+        if (
+          tree.hashHex !== expectedZHashHex ||
+          tree.time !== expectedZ.time ||
+          !equalBytes(tree.saplingTreeDigest, expectedZ.saplingTreeDigest) ||
+          !equalBytes(tree.orchardTreeDigest, expectedZ.orchardTreeDigest)
+        ) {
+          throw new ZcashRpcError('conflict', 'TreeState conflicts with expected receipt Z');
+        }
+      }
+    }
   }
+
+  if (blockSettled.status === 'rejected' && isZcashConflictError(blockSettled.reason)) {
+    throw blockSettled.reason;
+  }
+  if (treeSettled.status === 'rejected' && isZcashConflictError(treeSettled.reason)) {
+    throw treeSettled.reason;
+  }
+  if (decodeError) {
+    throw decodeError;
+  }
+  if (blockSettled.status === 'rejected') {
+    throw blockSettled.reason;
+  }
+  if (treeSettled.status === 'rejected') {
+    throw treeSettled.reason;
+  }
+  if (!block || !tree) {
+    throw new ZcashRpcError('format', 'Missing decoded Zcash block or tree');
+  }
+
   if (block.time !== tree.time) {
     throw new ZcashRpcError('conflict', 'Zcash timestamp mismatch between CompactBlock and TreeState');
   }
   if (block.displayHashHex !== tree.hashHex) {
     throw new ZcashRpcError('conflict', 'Reversed CompactBlock.hash does not match TreeState.hash');
-  }
-  if (options?.expectedLatestHash && !equalBytes(options.expectedLatestHash, block.rawHash)) {
-    throw new ZcashRpcError('conflict', 'Latest block hash does not match CompactBlock.hash');
   }
 
   const displayHashBytes = reverseBytes(block.rawHash);
@@ -787,8 +855,19 @@ export async function verifyZcashHistorical(
   targetHeight: bigint,
   options?: { fetchFn?: FetchLike; signal?: AbortSignal }
 ): Promise<ZcashConsensusOutcome> {
+  let expectedZData: ZPublicData | undefined;
+  if (expectedZBytes.length === 108) {
+    try {
+      expectedZData = deserializeZ(expectedZBytes);
+    } catch {
+      expectedZData = undefined;
+    }
+  }
+
   const obsResults = await Promise.allSettled(
-    ZCASH_ALLOWED_ORIGINS.map((origin) => fetchZcashAtHeight(origin, targetHeight, options))
+    ZCASH_ALLOWED_ORIGINS.map((origin) =>
+      fetchZcashAtHeight(origin, targetHeight, { ...options, expectedZData })
+    )
   );
 
   for (const r of obsResults) {

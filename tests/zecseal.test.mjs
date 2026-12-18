@@ -86,10 +86,25 @@ import {
   verifyZecSealSignature,
   zcashSignedMessageDigest,
 } from '../.test-dist/core/index.js';
+import { transformSync as esbuildTransformSync } from 'esbuild';
 import { SCREEN_COPY } from '../.test-dist/ui/copy.js';
 import { readShieldedAddressFromNoirWallet } from '../.test-dist/wallet/noir.js';
 import { runLicenseAndBundleAudit } from '../scripts/check-licenses.mjs';
 import { parseCloudflareHeadersFile, resolveCloudflareHeaders } from '../scripts/e2e-cdp.mjs';
+
+// Transpile production src/ui/app.ts into .test-dist/ui/app.js so T70/T72/T73 exercise the real UI controller
+const _appOutPath = path.resolve('.test-dist/ui/app.js');
+fs.mkdirSync(path.dirname(_appOutPath), { recursive: true });
+fs.writeFileSync(
+  _appOutPath,
+  esbuildTransformSync(fs.readFileSync(path.resolve('src/ui/app.ts'), 'utf8'), {
+    loader: 'ts',
+    format: 'esm',
+    target: 'es2022',
+  }).code,
+  'utf8'
+);
+const { initZecSealApp } = await import('../.test-dist/ui/app.js');
 
 // Block any accidental external network calls during offline unit suite T01-T60
 globalThis.fetch = async (url) => {
@@ -310,19 +325,51 @@ test('T03: P2SH+Sapling UA blocked as transparent while Sapling-only UA allowed'
   assert.equal(rOnly.canIssueMainnetUa, true);
 });
 
-test('T04: public UFVK 00/02/03 lengths (65/128/96B) identified with zero key bytes emitted', () => {
+test('T04: independent synthetic UFVK 00/02/03 vectors (65/128/96B) verified by independent SHA-256 with zero key bytes emitted', () => {
+  // Independent reference digests computed via standalone Python (hashlib.blake2b + Bech32m)
+  // over dummy zero-byte and deterministic pattern-byte synthetic UFVK payloads — ZERO zcash-test-vectors key columns!
+  const INDEPENDENT_ZERO_UFVK_LEN = 510;
+  const INDEPENDENT_ZERO_UFVK_SHA256 =
+    '86ca1bdd5c53841a751cd721ebf7ec9baa838116774a08415cd17af6e7f679b3';
+  const INDEPENDENT_PATTERN_UFVK_LEN = 510;
+  const INDEPENDENT_PATTERN_UFVK_SHA256 =
+    '9bfb05870f0ad2b0da5920f28e339ca4bcb4e55ed346a9cf915890774b05bbff';
+
   const synthUfvk = createSyntheticStructuralUfvk();
-  const info = inspectZip316(synthUfvk);
-  assert.equal(info.ok, true);
-  assert.equal(info.container, 'ufvk');
-  assert.equal(info.hasTransparent, true);
-  const byType = new Map(info.items.map((i) => [i.typecode, i]));
-  assert.equal(byType.get(0x00)?.length, 65);
-  assert.equal(byType.get(0x02)?.length, 128);
-  assert.equal(byType.get(0x03)?.length, 96);
-  // Verify summary never includes raw value bytes
-  const serialized = JSON.stringify(info);
-  assert.equal(serialized.includes('"value"'), false);
+  assert.equal(synthUfvk.length, INDEPENDENT_ZERO_UFVK_LEN);
+  assert.equal(
+    crypto.createHash('sha256').update(synthUfvk, 'ascii').digest('hex'),
+    INDEPENDENT_ZERO_UFVK_SHA256
+  );
+
+  const patternUfvk = encodeUnifiedContainer('uview', [
+    { typecode: 0x00, value: Uint8Array.from({ length: 65 }, (_, i) => i) },
+    { typecode: 0x02, value: Uint8Array.from({ length: 128 }, (_, i) => i % 251) },
+    { typecode: 0x03, value: Uint8Array.from({ length: 96 }, (_, i) => (i * 7 + 3) % 256) },
+  ]);
+  assert.equal(patternUfvk.length, INDEPENDENT_PATTERN_UFVK_LEN);
+  assert.equal(
+    crypto.createHash('sha256').update(patternUfvk, 'ascii').digest('hex'),
+    INDEPENDENT_PATTERN_UFVK_SHA256
+  );
+
+  for (const ufvk of [synthUfvk, patternUfvk]) {
+    const info = inspectZip316(ufvk);
+    assert.equal(info.ok, true);
+    assert.equal(info.container, 'ufvk');
+    assert.equal(info.hasTransparent, true);
+    const byType = new Map(info.items.map((i) => [i.typecode, i]));
+    assert.equal(byType.get(0x00)?.length, 65);
+    assert.equal(byType.get(0x02)?.length, 128);
+    assert.equal(byType.get(0x03)?.length, 96);
+    // Verify summary never includes raw value bytes
+    const serialized = JSON.stringify(info);
+    assert.equal(serialized.includes('"value"'), false);
+  }
+
+  // Flipping one character breaks Bech32m checksum
+  const mutated = synthUfvk.slice(0, -1) + (synthUfvk.endsWith('q') ? 'p' : 'q');
+  assert.equal(inspectZip316(mutated).ok, false);
 });
 
 test('T05: Rev 0 UFVK with 0x01 item marked unrecognized, never P2SH viewing key', () => {
@@ -2128,4 +2175,905 @@ test('T69 (P2-5): strict application/grpc-web+proto Content-Type & retry ONLY tr
   );
   assert.equal(bTransientCalls, 2);
   assert.equal(bOk.get(1), '0x38');
+});
+
+// ============================================================================
+// T70 - T75: Stage-4 G3 R2 Regression Tests (P0-01, P1-2, P1-4, P2-3, P2-5, P2-6)
+// ============================================================================
+
+function summarizeForTestWorker(receiptInput) {
+  const res = verifyReceiptLocal(receiptInput);
+  if (!res.ok || !res.parsed) {
+    return {
+      ok: false,
+      errorCode: res.errorCode ?? 'FORMAT_ERROR',
+      errorMessage: res.errorMessage ?? 'Invalid receipt',
+    };
+  }
+  const p = res.parsed;
+  return {
+    ok: true,
+    mode: p.receipt.mode,
+    kind: p.receipt.kind,
+    zHex: p.receipt.z,
+    bHex: p.receipt.b,
+    kHex: p.receipt.k,
+    pkHex: p.receipt.pk,
+    mB64: p.mB64,
+    mFirstByte: p.mBytes[0],
+    zHeight: p.zData.height.toString(),
+    zHashHex: bytesToHex(p.zData.hash),
+    zTime: p.zData.time.toString(),
+    zSaplingDigestHex: bytesToHex(p.zData.saplingTreeDigest),
+    zOrchardDigestHex: bytesToHex(p.zData.orchardTreeDigest),
+    bBlockNumber: p.bData.blockNumber.toString(),
+    bBlockHashHex: bytesToHex(p.bData.blockHash),
+    bBlockTime: p.bData.blockTime.toString(),
+    bTotalSupply: p.bData.totalSupply.toString(),
+    bRz: p.bData.rz.toString(),
+    bRw: p.bData.rw.toString(),
+    bTp: p.bData.tp.toString(),
+    bAnswer: p.bData.answer.toString(),
+    bUpdatedAt: p.bData.updatedAt.toString(),
+  };
+}
+
+function createMiniAppHarness(options = {}) {
+  const byId = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  class MiniElement {
+    constructor(tagName) {
+      this.tagName = String(tagName).toUpperCase();
+      this.attrs = new Map();
+      this.children = [];
+      this.listeners = new Map();
+      this.dataset = {};
+      this.hidden = false;
+      this.value = '';
+      this.checked = false;
+      this.files = null;
+      this.textContent = '';
+      this.focused = false;
+      this._id = '';
+    }
+    get id() {
+      return this._id;
+    }
+    set id(v) {
+      if (this._id && byId.get(this._id) === this) byId.delete(this._id);
+      this._id = String(v);
+      if (this._id) byId.set(this._id, this);
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (k === 'id') this.id = String(v);
+      if (k.startsWith('data-')) this.dataset[k.slice(5)] = String(v);
+    }
+    getAttribute(k) {
+      return this.attrs.get(k) ?? null;
+    }
+    removeAttribute(k) {
+      this.attrs.delete(k);
+    }
+    appendChild(child) {
+      if (child) this.children.push(child);
+      return child;
+    }
+    replaceChildren(...nodes) {
+      const clearIds = (n) => {
+        if (!n || typeof n !== 'object') return;
+        if (n._id && byId.get(n._id) === n) byId.delete(n._id);
+        if (Array.isArray(n.children)) {
+          for (const c of n.children) clearIds(c);
+        }
+      };
+      for (const old of this.children) clearIds(old);
+      this.children = nodes.filter(Boolean);
+    }
+    addEventListener(ev, fn) {
+      const list = this.listeners.get(ev) ?? [];
+      list.push(fn);
+      this.listeners.set(ev, list);
+    }
+    removeEventListener(ev, fn) {
+      const list = this.listeners.get(ev);
+      if (!list) return;
+      this.listeners.set(ev, list.filter((f) => f !== fn));
+    }
+    dispatchEvent(ev) {
+      const type = typeof ev === 'string' ? ev : ev.type;
+      const list = this.listeners.get(type) ?? [];
+      for (const fn of [...list]) fn(ev);
+    }
+    click() {
+      this.dispatchEvent({ type: 'click', preventDefault() {} });
+    }
+    focus() {
+      this.focused = true;
+    }
+    remove() {}
+    querySelector(sel) {
+      const match = (node) => {
+        if (!node || typeof node !== 'object') return null;
+        if (sel === 'svg.seal-svg' && node.tagName === 'SVG') return node;
+        if (sel === '.seal-canvas' && node.attrs?.get('class') === 'seal-canvas') return node;
+        if (sel === 'iframe.ufvk-frame' && node.tagName === 'IFRAME') return node;
+        for (const c of node.children ?? []) {
+          const found = match(c);
+          if (found) return found;
+        }
+        return null;
+      };
+      return match(this);
+    }
+  }
+
+  const requiredIds = [
+    ['brand-reset', 'button'],
+    ['header-open-receipt', 'button'],
+    ['hero-title', 'h1'],
+    ['hero-description', 'p'],
+    ['detail-status', 'p'],
+    ['inline-error', 'p'],
+    ['inline-note', 'p'],
+    ['work-panel', 'section'],
+    ['primary-cta', 'button'],
+    ['secondary-links', 'div'],
+    ['seal-frame', 'div'],
+    ['disclosure-area', 'section'],
+    ['hidden-file-input', 'input'],
+    ['live-announcer', 'div'],
+    ['footer-how', 'button'],
+    ['footer-privacy', 'button'],
+  ];
+  for (const [id, tag] of requiredIds) {
+    const node = new MiniElement(tag);
+    node.id = id;
+  }
+
+  const fakeDocument = {
+    body: new MiniElement('body'),
+    getElementById: (id) => byId.get(id) ?? null,
+    createElement: (tag) => new MiniElement(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+    importNode: (n) => n,
+    addEventListener: (ev, fn) => {
+      const arr = docListeners.get(ev) ?? [];
+      arr.push(fn);
+      docListeners.set(ev, arr);
+    },
+    dispatchEvent: (ev) => {
+      const arr = docListeners.get(ev.type) ?? [];
+      for (const fn of [...arr]) fn(ev);
+    },
+  };
+
+  const fakeWindow = {
+    noirwallet: options.noirwallet ?? undefined,
+    addEventListener: (ev, fn) => {
+      const arr = winListeners.get(ev) ?? [];
+      arr.push(fn);
+      winListeners.set(ev, arr);
+    },
+  };
+
+  class FakeDOMParser {
+    parseFromString() {
+      const svg = new MiniElement('svg');
+      svg.setAttribute('class', 'seal-svg');
+      const canvas = new MiniElement('g');
+      canvas.setAttribute('class', 'seal-canvas');
+      svg.appendChild(canvas);
+      return { documentElement: { firstElementChild: svg } };
+    }
+  }
+
+  const workerInstances = [];
+  class FakeWorker {
+    constructor() {
+      this.listeners = new Map();
+      this.terminated = false;
+      workerInstances.push(this);
+    }
+    addEventListener(ev, fn) {
+      const arr = this.listeners.get(ev) ?? [];
+      arr.push(fn);
+      this.listeners.set(ev, arr);
+    }
+    removeEventListener(ev, fn) {
+      const arr = this.listeners.get(ev);
+      if (!arr) return;
+      this.listeners.set(ev, arr.filter((f) => f !== fn));
+    }
+    emit(data) {
+      if (this.terminated) return;
+      const arr = this.listeners.get('message') ?? [];
+      for (const fn of [...arr]) fn({ data });
+    }
+    postMessage(msg) {
+      if (msg.type === 'wipe') {
+        queueMicrotask(() => this.emit({ id: msg.id, ok: true, data: { wiped: true } }));
+        return;
+      }
+      if (options.onWorkerMessage) {
+        options.onWorkerMessage(msg, this);
+        return;
+      }
+      // Default synchronous-microtask worker backed by real core verification functions
+      queueMicrotask(() => {
+        try {
+          if (msg.type === 'verify_local') {
+            const input = msg.receiptBytes ?? msg.receiptJson;
+            this.emit({ id: msg.id, ok: true, data: summarizeForTestWorker(input) });
+          } else if (msg.type === 'compare_reference') {
+            const local = verifyReceiptLocal(msg.receiptJson);
+            const cmp = local.ok && local.parsed
+              ? compareSavedReference(local.parsed, msg.savedReference)
+              : { status: 'invalid_receipt' };
+            this.emit({ id: msg.id, ok: true, data: cmp });
+          } else if (msg.type === 'compare_private') {
+            const local = verifyReceiptLocal(msg.receiptJson);
+            const cmp = local.ok && local.parsed
+              ? comparePrivateOrderDetails(
+                  local.parsed,
+                  msg.originalUri,
+                  msg.bscAccount,
+                  BigInt(msg.wWeiStr),
+                  msg.savedReference
+                )
+              : { ok: false, reason: 'Invalid receipt' };
+            this.emit({ id: msg.id, ok: true, data: cmp });
+          } else {
+            this.emit({ id: msg.id, ok: false, error: `Unhandled worker message ${msg.type}` });
+          }
+        } catch (err) {
+          this.emit({ id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  const prev = {
+    document: globalThis.document,
+    window: globalThis.window,
+    Worker: globalThis.Worker,
+    DOMParser: globalThis.DOMParser,
+  };
+  globalThis.document = fakeDocument;
+  globalThis.window = fakeWindow;
+  globalThis.Worker = FakeWorker;
+  globalThis.DOMParser = FakeDOMParser;
+
+  initZecSealApp();
+
+  return {
+    byId,
+    document: fakeDocument,
+    window: fakeWindow,
+    workerInstances,
+    cleanup() {
+      globalThis.document = prev.document;
+      globalThis.window = prev.window;
+      globalThis.Worker = prev.Worker;
+      globalThis.DOMParser = prev.DOMParser;
+    },
+  };
+}
+
+test('T70 (P0-01): concurrent comparison submit race — stale success or error NEVER overwrites newer reference mismatch (0 RPC calls)', async () => {
+  let fetchCalls = 0;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    fetchCalls++;
+    throw new Error(`Unexpected RPC call during comparison race: ${String(url)}`);
+  };
+
+  const uaA = makeSyntheticShieldedUa(0x31);
+  const uaB = makeSyntheticShieldedUa(0x32);
+  const acctA = '0x1111111111111111111111111111111111111111';
+  const acctB = '0x2222222222222222222222222222222222222222';
+  const wA = 1_000_000_000_000_000n;
+  const wB = 1_200_000_000_000_000n;
+
+  const qA = computeBscQuote(SYNTH_B_DATA, wA);
+  const qB = computeBscQuote(SYNTH_B_DATA, wB);
+  assert.equal(qA.ok, true);
+  assert.equal(qB.ok, true);
+
+  const orderA = issueReceipt({
+    mode: 'order',
+    ua: uaA,
+    bscAccount: acctA,
+    wWei: wA,
+    agreedZatoshi: qA.zZatoshi,
+    zData: SYNTH_Z_DATA,
+    bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
+  });
+  const orderB = issueReceipt({
+    mode: 'order',
+    ua: uaB,
+    bscAccount: acctB,
+    wWei: wB,
+    agreedZatoshi: qB.zZatoshi,
+    zData: SYNTH_Z_DATA,
+    bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
+  });
+
+  // Test BOTH directions (A->B and B->A) with reverse-order worker completion
+  for (const [first, second, acctFirst, wStrFirst] of [
+    [orderA, orderB, acctA, '0.001'],
+    [orderB, orderA, acctB, '0.0012'],
+  ]) {
+    const heldWorkerMessages = [];
+    const harness = createMiniAppHarness({
+      onWorkerMessage(msg, worker) {
+        if (msg.type === 'verify_local') {
+          const data = summarizeForTestWorker(msg.receiptBytes ?? msg.receiptJson);
+          queueMicrotask(() => worker.emit({ id: msg.id, ok: true, data }));
+          return;
+        }
+        // Hold compare_reference and compare_private so we control exact reverse-order completion!
+        heldWorkerMessages.push({ msg, worker });
+      },
+    });
+
+    try {
+      const bytes = new TextEncoder().encode(first.receiptJson);
+      const exactBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      harness.document.dispatchEvent({
+        type: 'drop',
+        preventDefault() {},
+        dataTransfer: {
+          files: [{ size: bytes.length, arrayBuffer: async () => exactBuf.slice(0) }],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(harness.byId.get('hero-title').textContent, 'Signature valid');
+
+      // Open reference + private detail panel
+      harness.byId.get('primary-cta').click();
+      harness.byId.get('btn-toggle-private-details').click();
+
+      // Fill matching ref + matching private details for `first`
+      const refInput = harness.byId.get('input-saved-ref');
+      const uriInput = harness.byId.get('input-verify-uri');
+      const bscInput = harness.byId.get('input-verify-bsc');
+      const wInput = harness.byId.get('input-verify-wbnb');
+      refInput.value = first.mB64;
+      refInput.dispatchEvent('input');
+      uriInput.value = first.paymentUri;
+      uriInput.dispatchEvent('input');
+      bscInput.value = acctFirst;
+      bscInput.dispatchEvent('input');
+      wInput.value = wStrFirst;
+      wInput.dispatchEvent('input');
+
+      // Submit #1 (matching ref + details) — pauses at compare_reference
+      harness.byId.get('primary-cta').click();
+      assert.equal(heldWorkerMessages.length, 1);
+      const submit1Ref = heldWorkerMessages[0];
+      assert.equal(submit1Ref.msg.type, 'compare_reference');
+      assert.equal(submit1Ref.msg.savedReference, first.mB64);
+
+      // Let Submit #1 pass compare_reference and enter compare_private (in flight!)
+      submit1Ref.worker.emit({ id: submit1Ref.msg.id, ok: true, data: { status: 'match' } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(heldWorkerMessages.length, 2);
+      const submit1Priv = heldWorkerMessages[1];
+      assert.equal(submit1Priv.msg.type, 'compare_private');
+
+      // Now user edits ONLY the reference input to `second.mB64` (mismatch!) and submits #2!
+      refInput.value = second.mB64;
+      refInput.dispatchEvent('input');
+      harness.byId.get('primary-cta').click();
+      assert.equal(heldWorkerMessages.length, 3);
+      const submit2Ref = heldWorkerMessages[2];
+      assert.equal(submit2Ref.msg.type, 'compare_reference');
+      assert.equal(submit2Ref.msg.savedReference, second.mB64);
+
+      // Submit #2 resolves FIRST with mismatch -> Different order
+      submit2Ref.worker.emit({ id: submit2Ref.msg.id, ok: true, data: { status: 'mismatch' } });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(harness.byId.get('hero-title').textContent, 'Different order');
+
+      // Now stale Submit #1's compare_private resolves LATE with { ok: true }!
+      submit1Priv.worker.emit({ id: submit1Priv.msg.id, ok: true, data: { ok: true } });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // MUST STILL BE "Different order" — NEVER overwritten to "Recheck public records"!
+      assert.equal(harness.byId.get('hero-title').textContent, 'Different order');
+      assert.equal(fetchCalls, 0);
+
+      // Also verify stale error from an earlier submit cannot overwrite newer mismatch
+      harness.byId.get('input-saved-ref').value = first.mB64;
+      harness.byId.get('input-saved-ref').dispatchEvent('input');
+      harness.byId.get('primary-cta').click();
+      const submit3Ref = heldWorkerMessages[3];
+      harness.byId.get('input-saved-ref').value = second.mB64;
+      harness.byId.get('input-saved-ref').dispatchEvent('input');
+      harness.byId.get('primary-cta').click();
+      const submit4Ref = heldWorkerMessages[4];
+      submit4Ref.worker.emit({ id: submit4Ref.msg.id, ok: true, data: { status: 'mismatch' } });
+      await new Promise((r) => setTimeout(r, 10));
+      submit3Ref.worker.emit({ id: submit3Ref.msg.id, ok: false, error: 'Stale error' });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(harness.byId.get('hero-title').textContent, 'Different order');
+      assert.equal(harness.byId.get('inline-error').textContent, '');
+      assert.equal(fetchCalls, 0);
+    } finally {
+      harness.cleanup();
+    }
+  }
+
+  globalThis.fetch = prevFetch;
+});
+
+test('T71 (P1-2): compound RPC conflict + fetch failure ALWAYS yields mismatch (0 fallback) and execution reverted never offers fallback', async () => {
+  const bBytes = serializeB(SYNTH_B_DATA);
+  const zBytes = serializeZ(SYNTH_Z_DATA);
+  const healthyBsc = makeMockBscFetch();
+
+  // 1. Same-batch BSC chainId 97 + header not found -> mismatch (NOT single_source!)
+  const sameBatchConflict = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === 'https://bsc-rpc.publicnode.com') {
+        const body = JSON.parse(String(init.body));
+        const items = Array.isArray(body) ? body : [body];
+        const replies = items.map((req) => {
+          if (req.method === 'eth_chainId') return { jsonrpc: '2.0', id: req.id, result: '0x61' };
+          return { jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'header not found' } };
+        });
+        return new Response(JSON.stringify(replies), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return healthyBsc(url, init);
+    },
+  });
+  assert.equal(sameBatchConflict.status, 'mismatch');
+
+  // 2. Wrong getPair in Batch 2 followed by HTTP 503 on Batch 3 -> mismatch (0 fallback)
+  let publicNodeBatchCount = 0;
+  const badPairThen503 = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === 'https://bsc-rpc.publicnode.com') {
+        publicNodeBatchCount++;
+        if (publicNodeBatchCount >= 4) {
+          return new Response('unavailable', { status: 503 });
+        }
+        return makeMockBscFetch({ factoryPair: '0x000000000000000000000000000000000000dead' })(url, init);
+      }
+      return healthyBsc(url, init);
+    },
+  });
+  assert.equal(badPairThen503.status, 'mismatch');
+
+  // 3. Same-batch wrong getPair + missing trie node -> mismatch (0 fallback)
+  const sameBatchBadPairAndPruned = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === 'https://bsc-rpc.publicnode.com') {
+        const body = JSON.parse(String(init.body));
+        const items = Array.isArray(body) ? body : [body];
+        if (items.some((r) => r.id === 14)) {
+          return new Response(
+            JSON.stringify([
+              { jsonrpc: '2.0', id: 13, result: '0x' + abiWordUint(18n) },
+              {
+                jsonrpc: '2.0',
+                id: 14,
+                result: '0x' + abiWordAddress('0x000000000000000000000000000000000000dead'),
+              },
+              { jsonrpc: '2.0', id: 15, error: { code: -32000, message: 'missing trie node' } },
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+      }
+      return healthyBsc(url, init);
+    },
+  });
+  assert.equal(sameBatchBadPairAndPruned.status, 'mismatch');
+
+  // 4. Generic execution reverted MUST NOT be classified as historical_unavailable -> 0 retries, NO fallbackOrigin!
+  let revertCalls = 0;
+  const execReverted = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === 'https://bscrpc.pancakeswap.finance') {
+        const body = JSON.parse(String(init.body));
+        const items = Array.isArray(body) ? body : [body];
+        if (items.some((r) => r.method === 'eth_call')) {
+          revertCalls++;
+          return new Response(
+            JSON.stringify(
+              items.map((r) => ({
+                jsonrpc: '2.0',
+                id: r.id,
+                error: { code: 3, message: 'execution reverted' },
+              }))
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+      }
+      return healthyBsc(url, init);
+    },
+  });
+  assert.equal(revertCalls, 1, 'execution reverted must not retry');
+  assert.equal(execReverted.status, 'single_source');
+  assert.equal(execReverted.fallbackOrigin, undefined, 'execution reverted must NOT offer fallback');
+
+  // 5. Confirmed archival-pruning ("state is not available") STILL offers fallbackOrigin!
+  const stateUnavailable = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === 'https://bscrpc.pancakeswap.finance') {
+        const body = JSON.parse(String(init.body));
+        const items = Array.isArray(body) ? body : [body];
+        if (items.some((r) => r.method === 'eth_call')) {
+          return new Response(
+            JSON.stringify(
+              items.map((r) => ({
+                jsonrpc: '2.0',
+                id: r.id,
+                error: { code: -32000, message: 'state is not available' },
+              }))
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+      }
+      return healthyBsc(url, init);
+    },
+  });
+  assert.equal(stateUnavailable.status, 'single_source');
+  assert.equal(stateUnavailable.fallbackOrigin, 'https://bsc-dataseed.bnbchain.org');
+
+  // 6. Zcash compound: TreeState.network='test' + GetBlock HTTP 503 on one provider -> mismatch (NOT single_source!)
+  const rawHash = reverseBytes(SYNTH_Z_DATA.hash);
+  const okBlockPayload = concatBytes(
+    makeProtoFieldVarint(2, SYNTH_Z_DATA.height),
+    makeProtoFieldBytes(3, rawHash),
+    makeProtoFieldVarint(5, SYNTH_Z_DATA.time)
+  );
+  const makeTreePayload = (net) =>
+    concatBytes(
+      makeProtoFieldBytes(1, new TextEncoder().encode(net)),
+      makeProtoFieldVarint(2, SYNTH_Z_DATA.height),
+      makeProtoFieldBytes(3, new TextEncoder().encode(bytesToHex(SYNTH_Z_DATA.hash))),
+      makeProtoFieldVarint(4, SYNTH_Z_DATA.time),
+      makeProtoFieldBytes(5, new TextEncoder().encode('aabb')),
+      makeProtoFieldBytes(6, new TextEncoder().encode('ccdd'))
+    );
+
+  const zCompound = await verifyZcashHistorical(zBytes, SYNTH_Z_DATA.height, {
+    fetchFn: async (url) => {
+      const u = String(url);
+      const isBadHost = u.startsWith(ZCASH_ALLOWED_ORIGINS[1]);
+      if (u.endsWith('/GetLightdInfo')) {
+        return new Response(
+          makeGrpcResponse(makeProtoFieldBytes(4, new TextEncoder().encode('main'))),
+          { status: 200, headers: { 'content-type': 'application/grpc-web+proto' } }
+        );
+      }
+      if (u.endsWith('/GetBlock')) {
+        if (isBadHost) return new Response('unavailable', { status: 503 });
+        return new Response(makeGrpcResponse(okBlockPayload), {
+          status: 200,
+          headers: { 'content-type': 'application/grpc-web+proto' },
+        });
+      }
+      if (u.endsWith('/GetTreeState')) {
+        return new Response(makeGrpcResponse(makeTreePayload(isBadHost ? 'test' : 'main')), {
+          status: 200,
+          headers: { 'content-type': 'application/grpc-web+proto' },
+        });
+      }
+      throw new Error(`Unexpected Zcash URL ${u}`);
+    },
+  });
+  assert.equal(zCompound.status, 'mismatch');
+});
+
+test('T72 (P1-4): pending wallet connect cancelled by Reset detaches 3 listeners immediately & late rejection never wipes new manual order', async () => {
+  const goodUa = makeSyntheticShieldedUa(0x77);
+  const attached = new Map();
+  let rejectPendingConnect;
+  let connectCallCount = 0;
+
+  const mockNoirWallet = {
+    isNoirWallet: true,
+    version: '2.1.0',
+    zcash: {
+      request: async ({ method }) => {
+        if (method === 'zcash_getAccounts') return null;
+        if (method === 'zcash_requestAccounts') {
+          connectCallCount++;
+          if (connectCallCount === 1) {
+            return new Promise((_, reject) => {
+              rejectPendingConnect = reject;
+            });
+          }
+          return { transparent: 't1x', shielded: goodUa };
+        }
+        if (method === 'zcash_getAddresses') {
+          return { transparent: 't1x', shielded: goodUa };
+        }
+        throw new Error(`Unexpected wallet method ${method}`);
+      },
+      on: (ev, fn) => {
+        const set = attached.get(ev) ?? new Set();
+        set.add(fn);
+        attached.set(ev, set);
+      },
+      removeListener: (ev, fn) => {
+        const set = attached.get(ev);
+        if (set) {
+          set.delete(fn);
+          if (set.size === 0) attached.delete(ev);
+        }
+      },
+    },
+  };
+
+  const totalAttached = () => [...attached.values()].reduce((acc, s) => acc + s.size, 0);
+  const harness = createMiniAppHarness({ noirwallet: mockNoirWallet });
+
+  try {
+    // 1. Navigate to Use my order -> click Read from Noir Wallet (connect stays pending)
+    harness.byId.get('btn-use-my-order').click();
+    harness.byId.get('btn-read-noir').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(totalAttached(), 3, '3 wallet listeners must be registered immediately on subscribe');
+
+    // 2. User clicks Reset while connect() is still pending -> ALL 3 listeners detached immediately!
+    harness.byId.get('brand-reset').click();
+    assert.equal(totalAttached(), 0, 'Reset must detach all 3 pending wallet listeners immediately');
+
+    // 3. User enters a brand-new manual order (42-char account, 5-char WBNB, 1-char ZEC)
+    harness.byId.get('btn-use-my-order').click();
+    const acctInput = harness.byId.get('input-order-bsc');
+    const wInput = harness.byId.get('input-order-wbnb');
+    const zInput = harness.byId.get('input-order-zec');
+    acctInput.value = '0x1111111111111111111111111111111111111111';
+    acctInput.dispatchEvent('input');
+    wInput.value = '0.001';
+    wInput.dispatchEvent('input');
+    zInput.value = '1';
+    zInput.dispatchEvent('input');
+
+    // 4. Stale pending connect() now rejects LATE!
+    rejectPendingConnect(new Error('User rejected'));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // New manual order MUST remain completely untouched (42, 5, 1)!
+    assert.equal(harness.byId.get('input-order-bsc').value.length, 42);
+    assert.equal(harness.byId.get('input-order-wbnb').value.length, 5);
+    assert.equal(harness.byId.get('input-order-zec').value.length, 1);
+    assert.equal(totalAttached(), 0);
+
+    // 5. Now connect an active wallet and confirm valid accountsChanged STILL wipes everything!
+    harness.byId.get('btn-read-noir').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.byId.get('input-order-ua').value, goodUa);
+    assert.equal(totalAttached(), 3);
+
+    // Re-enter account & amounts on active wallet session
+    harness.byId.get('input-order-bsc').value = '0x1111111111111111111111111111111111111111';
+    harness.byId.get('input-order-bsc').dispatchEvent('input');
+    harness.byId.get('input-order-wbnb').value = '0.001';
+    harness.byId.get('input-order-wbnb').dispatchEvent('input');
+
+    // Active wallet fires accountsChanged -> MUST wipe all 4 inputs & detach all 3 listeners!
+    for (const fn of [...(attached.get('accountsChanged') ?? [])]) fn();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(harness.byId.get('input-order-ua').value, '');
+    assert.equal(harness.byId.get('input-order-bsc').value, '');
+    assert.equal(harness.byId.get('input-order-wbnb').value, '');
+    assert.equal(harness.byId.get('input-order-zec').value, '');
+    assert.equal(totalAttached(), 0);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('T73 (P2-3): file drop & picker selection assign generation BEFORE arrayBuffer() so Reset or newer file discards late fulfillment and rejection', async () => {
+  const valid = issueReceipt({
+    mode: 'sample',
+    ua: PUBLIC_ORCHARD_UA,
+    bscAccount: PUBLIC_SAMPLE_BSC_ACCOUNT,
+    wWei: PUBLIC_SAMPLE_WBNB_WEI,
+    zData: SYNTH_Z_DATA,
+    bData: SYNTH_B_DATA,
+    nowSec: SYNTH_B_DATA.blockTime,
+  });
+  const validBytes = new TextEncoder().encode(valid.receiptJson);
+  const validBuf = validBytes.buffer.slice(validBytes.byteOffset, validBytes.byteOffset + validBytes.byteLength);
+  const harness = createMiniAppHarness();
+
+  try {
+    // 1. File drop fulfillment race vs Reset
+    let resolveDrop1;
+    harness.document.dispatchEvent({
+      type: 'drop',
+      preventDefault() {},
+      dataTransfer: {
+        files: [{ size: validBytes.length, arrayBuffer: () => new Promise((r) => { resolveDrop1 = r; }) }],
+      },
+    });
+    harness.byId.get('brand-reset').click();
+    assert.equal(harness.byId.get('hero-title').textContent, 'Check a ZEC receipt');
+    resolveDrop1(validBuf.slice(0));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.byId.get('hero-title').textContent, 'Check a ZEC receipt');
+
+    // 2. File drop rejection race vs Reset
+    let rejectDrop2;
+    harness.document.dispatchEvent({
+      type: 'drop',
+      preventDefault() {},
+      dataTransfer: {
+        files: [{ size: validBytes.length, arrayBuffer: () => new Promise((_, rej) => { rejectDrop2 = rej; }) }],
+      },
+    });
+    harness.byId.get('brand-reset').click();
+    rejectDrop2(new Error('Disk read interrupted'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.byId.get('hero-title').textContent, 'Check a ZEC receipt');
+
+    // 3. File picker change race vs Reset (both fulfillment & rejection)
+    let resolvePick1;
+    const fileInput = harness.byId.get('hidden-file-input');
+    fileInput.files = [{ size: validBytes.length, arrayBuffer: () => new Promise((r) => { resolvePick1 = r; }) }];
+    fileInput.dispatchEvent('change');
+    harness.byId.get('brand-reset').click();
+    resolvePick1(validBuf.slice(0));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.byId.get('hero-title').textContent, 'Check a ZEC receipt');
+
+    let rejectPick2;
+    fileInput.files = [{ size: validBytes.length, arrayBuffer: () => new Promise((_, rej) => { rejectPick2 = rej; }) }];
+    fileInput.dispatchEvent('change');
+    harness.byId.get('brand-reset').click();
+    rejectPick2(new Error('Picker read failed'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.byId.get('hero-title').textContent, 'Check a ZEC receipt');
+
+    // 4. Slow File 1 followed by fast File 2: File 2 wins, late File 1 rejection is discarded
+    let rejectSlowFile1;
+    harness.document.dispatchEvent({
+      type: 'drop',
+      preventDefault() {},
+      dataTransfer: {
+        files: [{ size: validBytes.length, arrayBuffer: () => new Promise((_, rej) => { rejectSlowFile1 = rej; }) }],
+      },
+    });
+    harness.document.dispatchEvent({
+      type: 'drop',
+      preventDefault() {},
+      dataTransfer: {
+        files: [{ size: validBytes.length, arrayBuffer: async () => validBuf.slice(0) }],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.byId.get('hero-title').textContent, 'Signature valid');
+    rejectSlowFile1(new Error('Late failure from superseded file'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(harness.byId.get('hero-title').textContent, 'Signature valid');
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('T74 (P2-5): BSC HTTP 200 body-stream abort retried once & fallback-eligible, while invalid JSON and user AbortSignal do NOT retry', async () => {
+  const bBytes = serializeB(SYNTH_B_DATA);
+  const healthyBsc = makeMockBscFetch();
+
+  const makeAbortingBodyResponse = () => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0"'));
+        controller.error(new TypeError('network connection aborted mid-body'));
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  // 1. Body-stream abort on first attempt retries ONCE and succeeds on second attempt
+  let streamRetryCalls = 0;
+  const recovered = await callBscJsonRpcBatch(
+    BSC_ALLOWED_ORIGINS[0],
+    [{ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }],
+    {
+      fetchFn: async () => {
+        streamRetryCalls++;
+        if (streamRetryCalls === 1) return makeAbortingBodyResponse();
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x38' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    }
+  );
+  assert.equal(streamRetryCalls, 2);
+  assert.equal(recovered.get(1), '0x38');
+
+  // 2. Persistent body-stream abort on one host makes 2 attempts and offers single_source fallbackOrigin!
+  let hostAbortCalls = 0;
+  const singleWithFallback = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === 'https://bscrpc.pancakeswap.finance') {
+        hostAbortCalls++;
+        return makeAbortingBodyResponse();
+      }
+      return healthyBsc(url, init);
+    },
+  });
+  assert.equal(hostAbortCalls, 2, 'Body-stream abort must be retried once');
+  assert.equal(singleWithFallback.status, 'single_source');
+  assert.equal(singleWithFallback.origin, 'https://bsc-rpc.publicnode.com');
+  assert.equal(singleWithFallback.fallbackOrigin, 'https://bsc-dataseed.bnbchain.org');
+
+  // 3. Invalid JSON syntax on one host makes 1 attempt (0 retries) and NO fallbackOrigin!
+  let badJsonCalls = 0;
+  const singleNoFallback = await verifyBscHistorical(bBytes, SYNTH_B_DATA.blockNumber, {
+    fetchFn: async (url, init) => {
+      if (String(url) === 'https://bscrpc.pancakeswap.finance') {
+        badJsonCalls++;
+        return new Response('<html>not json</html>', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return healthyBsc(url, init);
+    },
+  });
+  assert.equal(badJsonCalls, 1, 'Invalid JSON syntax must NOT retry');
+  assert.equal(singleNoFallback.status, 'single_source');
+  assert.equal(singleNoFallback.fallbackOrigin, undefined, 'Invalid JSON must NOT offer fallback');
+
+  // 4. Caller AbortSignal cancellation during body read makes 1 attempt (0 retries)!
+  const userAbort = new AbortController();
+  let userAbortCalls = 0;
+  await assert.rejects(() =>
+    callBscJsonRpcBatch(
+      BSC_ALLOWED_ORIGINS[0],
+      [{ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }],
+      {
+        signal: userAbort.signal,
+        fetchFn: async () => {
+          userAbortCalls++;
+          const stream = new ReadableStream({
+            start() {
+              setTimeout(() => userAbort.abort(new Error('User cancelled')), 10);
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+      }
+    )
+  );
+  assert.equal(userAbortCalls, 1, 'User AbortSignal cancellation must NOT retry');
+});
+
+test('T75 (P2-6): subtitle (.hero-description) enforces text-wrap: balance and repo contains zero [11][5] UFVK literals', () => {
+  const css = fs.readFileSync(path.resolve('src/ui/styles.css'), 'utf8');
+  const subtitleBlock = css.match(/\.hero-description\s*\{[^}]*\}/);
+  assert.ok(subtitleBlock, 'Expected .hero-description subtitle rule');
+  assert.equal(subtitleBlock[0].includes('text-wrap: balance;'), true);
+
+  for (const rel of ['src/core/vectors.ts', 'src/core/zip316.ts', 'src/ufvk/ufvk.ts', 'tests/zecseal.test.mjs']) {
+    const text = fs.readFileSync(path.resolve(rel), 'utf8');
+    assert.equal(
+      /\buview(?:test)?1[023456789acdefghjklmnpqrstuvwxyz]{40,}\b/i.test(text),
+      false,
+      `Found raw hardcoded uview1... literal in ${rel}`
+    );
+  }
 });

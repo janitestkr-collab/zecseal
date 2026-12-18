@@ -621,7 +621,36 @@ async function main() {
     }
     console.log('[PASS] P0-01 separate mismatched reference rejected immediately in browser with 0 network calls');
 
-    // 8. Verify rapid order check + immediate Reset produces 0 uncaught Worker wiped rejections (P2-3)
+    // 7c. P0-01 concurrent submit race in real Chrome: submit matching ref, then immediately mutate to wrong ref & submit -> must stay "Different order" with 0 network calls
+    await evalJs(
+      cdp,
+      `(async () => {
+        const goodRef = ${JSON.stringify(refVal)};
+        const wrongRef = '${refVal[0] === 'A' ? 'B' : 'A'}' + '${refVal.slice(1)}';
+        const refInput = document.getElementById('input-saved-ref');
+        refInput.value = goodRef;
+        refInput.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('primary-cta').click();
+        await new Promise((r) => setTimeout(r, 1));
+        const refInput2 = document.getElementById('input-saved-ref');
+        if (refInput2) {
+          refInput2.value = wrongRef;
+          refInput2.dispatchEvent(new Event('input', { bubbles: true }));
+          document.getElementById('primary-cta').click();
+        }
+      })()`
+    );
+    await new Promise((r) => setTimeout(r, 250));
+    const afterRaceTitle = await evalJs(cdp, 'document.getElementById("hero-title")?.textContent');
+    if (afterRaceTitle !== 'Different order') {
+      throw new Error(`P0-01 concurrent submit race failed: expected "Different order", got "${afterRaceTitle}"`);
+    }
+    if (allExternalRequests.length !== reqCountBeforeBom) {
+      throw new Error('P0-01 concurrent submit race triggered external network call');
+    }
+    console.log('[PASS] P0-01 rapid concurrent reference submit stayed "Different order" with 0 network calls');
+
+    // 8. Verify rapid order check + immediate Reset produces 0 uncaught Worker wiped rejections & file drop + immediate Reset stays on initial screen (P2-3)
     await evalJs(cdp, 'document.getElementById("brand-reset").click()');
     await waitUntil(cdp, 'document.getElementById("hero-title")?.textContent === "Check a ZEC receipt"', 5000, 'reset home');
     await evalJs(cdp, 'document.getElementById("btn-use-my-order").click()');
@@ -637,7 +666,25 @@ async function main() {
       })()`
     );
     await new Promise((r) => setTimeout(r, 300));
-    console.log('[PASS] Rapid order check + immediate reset produced 0 uncaught rejections');
+    // P2-3: Drop valid receipt then immediately click Reset -> screen must remain "Check a ZEC receipt"
+    await evalJs(
+      cdp,
+      `(() => {
+        const validJson = ${JSON.stringify(capturedReceiptJson)};
+        const body = new TextEncoder().encode(validJson);
+        const dt = new DataTransfer();
+        dt.items.add(new File([body], 'valid-receipt-race.json', { type: 'application/json' }));
+        const ev = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+        document.dispatchEvent(ev);
+        document.getElementById('brand-reset').click();
+      })()`
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const afterDropResetTitle = await evalJs(cdp, 'document.getElementById("hero-title")?.textContent');
+    if (afterDropResetTitle !== 'Check a ZEC receipt') {
+      throw new Error(`P2-3 drop+reset race failed: expected "Check a ZEC receipt", got "${afterDropResetTitle}"`);
+    }
+    console.log('[PASS] Rapid order check + reset and valid drop + immediate reset stayed clean with 0 uncaught rejections');
 
     // 9. Verify CF-merged response headers directly for /, /ufvk, /ufvk.html, and worker
     const rootResp = await fetch(origin + '/');

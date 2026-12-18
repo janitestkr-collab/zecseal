@@ -12,6 +12,7 @@ export interface NoirReadOnlyResult {
 
 export interface NoirReadOnlyHooks {
   onInvalidate?: () => void;
+  onSubscribe?: (unsubscribe: () => void) => void;
   getWallet?: () => NoirWalletProvider | null;
   isStale?: () => boolean;
 }
@@ -67,18 +68,29 @@ export async function readShieldedAddressFromNoirWallet(
     if (invalidated) return;
     invalidated = true;
     unsubscribe();
+    if (hooks?.isStale?.()) return;
     hooks?.onInvalidate?.();
   };
 
   const isStaleNow = (): boolean => invalidated || Boolean(hooks?.isStale?.());
 
   try {
-    // Subscribe to account/network/disconnect changes so private form & worker state wipe immediately
+    if (isStaleNow()) {
+      return {
+        ok: false,
+        code: 'REJECTED',
+        message: 'Wallet unavailable. Enter a shielded address manually.',
+      };
+    }
+
+    // Subscribe to account/network/disconnect changes so private form & worker state wipe immediately,
+    // and register the unsubscribe handle IMMEDIATELY so reset/supersede detaches listeners even while connect() is pending.
     if (hooks?.onInvalidate && typeof wallet.zcash.on === 'function') {
       attachedHandler = invalidate;
       for (const ev of WALLET_INVALIDATE_EVENTS) {
         wallet.zcash.on(ev, invalidate);
       }
+      hooks.onSubscribe?.(unsubscribe);
     }
 
     const existing = await wallet.zcash.getAccounts();
@@ -161,7 +173,9 @@ export async function readShieldedAddressFromNoirWallet(
       unsubscribe,
     };
   } catch {
-    if (!invalidated) {
+    if (isStaleNow()) {
+      unsubscribe();
+    } else if (!invalidated) {
       invalidate();
     } else {
       unsubscribe();

@@ -304,6 +304,8 @@ export function initZecSealApp(): void {
   const workerBridge = new CryptoWorkerBridge();
   let state = createInitialState();
   let requestGeneration = 0;
+  let compareGen = 0;
+  let walletConnectGen = 0;
   let activeAbort: AbortController | null = null;
   let detachWalletListeners: (() => void) | null = null;
   const activeObjectUrls = new Set<string>();
@@ -334,6 +336,7 @@ export function initZecSealApp(): void {
 
   function abortInFlight(): void {
     requestGeneration++;
+    compareGen++;
     if (activeAbort) {
       activeAbort.abort();
       activeAbort = null;
@@ -350,6 +353,7 @@ export function initZecSealApp(): void {
   }
 
   function detachWallet(): void {
+    walletConnectGen++;
     if (detachWalletListeners) {
       const fn = detachWalletListeners;
       detachWalletListeners = null;
@@ -698,7 +702,10 @@ export function initZecSealApp(): void {
       });
       refInput.value = state.savedReferenceInput;
       refInput.addEventListener('input', () => {
+        compareGen++;
         state.savedReferenceInput = refInput.value;
+        state.referenceMatched = false;
+        state.privateDetailsChecked = false;
         state.inlineError = '';
       });
       refGroup.appendChild(refInput);
@@ -716,7 +723,10 @@ export function initZecSealApp(): void {
         });
         uriInput.value = state.verifyUri;
         uriInput.addEventListener('input', () => {
+          compareGen++;
           state.verifyUri = uriInput.value;
+          state.referenceMatched = false;
+          state.privateDetailsChecked = false;
           state.inlineError = '';
         });
         uriGroup.appendChild(uriInput);
@@ -734,7 +744,10 @@ export function initZecSealApp(): void {
         });
         acctInput.value = state.verifyBscAccount;
         acctInput.addEventListener('input', () => {
+          compareGen++;
           state.verifyBscAccount = acctInput.value;
+          state.referenceMatched = false;
+          state.privateDetailsChecked = false;
           state.inlineError = '';
         });
         acctGroup.appendChild(acctInput);
@@ -753,7 +766,10 @@ export function initZecSealApp(): void {
         });
         wInput.value = state.verifyWbnb;
         wInput.addEventListener('input', () => {
+          compareGen++;
           state.verifyWbnb = wInput.value;
+          state.referenceMatched = false;
+          state.privateDetailsChecked = false;
           state.inlineError = '';
         });
         wGroup.appendChild(wInput);
@@ -938,6 +954,9 @@ export function initZecSealApp(): void {
             makeQuietButton(
               state.showPrivateDetailsPanel ? 'Reference only' : UI_LABELS.checkPrivateDetails,
               () => {
+                compareGen++;
+                state.referenceMatched = false;
+                state.privateDetailsChecked = false;
                 state.showPrivateDetailsPanel = !state.showPrivateDetailsPanel;
                 if (!state.showPrivateDetailsPanel) {
                   state.verifyUri = '';
@@ -955,6 +974,7 @@ export function initZecSealApp(): void {
             makeQuietButton(
               'Check public records',
               () => {
+                compareGen++;
                 state.checkPublicOnlyWithoutRef = true;
                 state.screen = 'recheck_consent';
                 render();
@@ -1095,7 +1115,7 @@ export function initZecSealApp(): void {
 
   async function runReadNoirWallet(): Promise<void> {
     detachWallet();
-    const myGen = ++requestGeneration;
+    const myWalletGen = walletConnectGen;
     state.inlineError = '';
 
     const wipeToManualOrderEntry = (errMsg: string = UI_LABELS.errWalletUnavailable): void => {
@@ -1106,19 +1126,27 @@ export function initZecSealApp(): void {
     };
 
     const res = await readShieldedAddressFromNoirWallet({
-      isStale: () => myGen !== requestGeneration,
+      onSubscribe: (unsub) => {
+        if (myWalletGen !== walletConnectGen) {
+          unsub();
+          return;
+        }
+        detachWalletListeners = unsub;
+      },
+      isStale: () => myWalletGen !== walletConnectGen,
       onInvalidate: () => {
+        if (myWalletGen !== walletConnectGen) return;
         wipeToManualOrderEntry(UI_LABELS.errWalletUnavailable);
       },
     });
 
-    if (myGen !== requestGeneration) {
+    if (myWalletGen !== walletConnectGen) {
       res.unsubscribe?.();
       return;
     }
 
     if (!res.ok) {
-      res.unsubscribe?.();
+      detachWallet();
       if (res.code === 'REJECTED') {
         wipeToManualOrderEntry(res.message ?? UI_LABELS.errWalletUnavailable);
         return;
@@ -1138,7 +1166,7 @@ export function initZecSealApp(): void {
     }
 
     if (res.address) {
-      detachWalletListeners = res.unsubscribe ?? null;
+      detachWalletListeners = res.unsubscribe ?? detachWalletListeners;
       state.orderUa = res.address;
       state.pendingQuote = null;
       render();
@@ -1502,11 +1530,45 @@ export function initZecSealApp(): void {
     }
   }
 
-  async function handleOpenedReceiptBytes(rawBytes: Uint8Array): Promise<void> {
-    // Opening a new file wipes ALL prior pinned references, receipts, and results!
+  function handleSelectedReceiptFile(file: File): void {
+    // Assign a fresh generation token IMMEDIATELY on selection/drop (BEFORE awaiting file.arrayBuffer())
+    // so any reset or newer file selection discards both fulfillment and rejection of this read.
     fullWipe('open_file');
     const myGen = requestGeneration;
     state.flowOrigin = 'verify';
+
+    if (file.size > 4096) {
+      state.screen = 'invalid_receipt';
+      render();
+      focusHeadlineOnFailure();
+      return;
+    }
+
+    void file.arrayBuffer().then(
+      (buf) => {
+        if (myGen !== requestGeneration) return;
+        void handleOpenedReceiptBytes(new Uint8Array(buf), myGen);
+      },
+      () => {
+        if (myGen !== requestGeneration) return;
+        state.screen = 'invalid_receipt';
+        render();
+        focusHeadlineOnFailure();
+      }
+    );
+  }
+
+  async function handleOpenedReceiptBytes(rawBytes: Uint8Array, expectedGen?: number): Promise<void> {
+    let myGen: number;
+    if (expectedGen !== undefined) {
+      if (expectedGen !== requestGeneration) return;
+      myGen = expectedGen;
+    } else {
+      // Opening a new file wipes ALL prior pinned references, receipts, and results!
+      fullWipe('open_file');
+      myGen = requestGeneration;
+      state.flowOrigin = 'verify';
+    }
 
     if (rawBytes.length === 0 || rawBytes.length > 4096) {
       state.screen = 'invalid_receipt';
@@ -1547,7 +1609,8 @@ export function initZecSealApp(): void {
 
   async function runCompareReferenceOrDetails(): Promise<void> {
     if (!state.receiptJson || !state.summary) return;
-    const myGen = requestGeneration;
+    const myReqGen = requestGeneration;
+    const myCompareGen = ++compareGen;
     state.inlineError = '';
 
     if (!state.showReferencePanel) {
@@ -1559,13 +1622,22 @@ export function initZecSealApp(): void {
       return;
     }
 
+    // Snapshot ALL comparison inputs once at submit time so concurrent edits/submits never cross-contaminate
+    const receiptJsonSnapshot = state.receiptJson;
     const refTrimmed = state.savedReferenceInput.trim();
     const hasSavedRef = refTrimmed.length > 0;
+    const showPrivateSnapshot = state.showPrivateDetailsPanel;
+    const verifyUriTrimmed = state.verifyUri.trim();
+    const verifyBscTrimmed = state.verifyBscAccount.trim();
+    const verifyWbnbTrimmed = state.verifyWbnb.trim();
     const hasPrivateInputs =
-      state.showPrivateDetailsPanel &&
-      (state.verifyUri.trim().length > 0 ||
-        state.verifyBscAccount.trim().length > 0 ||
-        state.verifyWbnb.trim().length > 0);
+      showPrivateSnapshot &&
+      (verifyUriTrimmed.length > 0 || verifyBscTrimmed.length > 0 || verifyWbnbTrimmed.length > 0);
+
+    const isCurrent = (): boolean => myReqGen === requestGeneration && myCompareGen === compareGen;
+
+    state.referenceMatched = false;
+    state.privateDetailsChecked = false;
 
     try {
       // P0-01: Whenever ANY non-empty separate memo reference is supplied, validate it FIRST!
@@ -1573,10 +1645,10 @@ export function initZecSealApp(): void {
       if (hasSavedRef) {
         const refCmp = await workerBridge.call<{ status: string }>({
           type: 'compare_reference',
-          receiptJson: state.receiptJson,
+          receiptJson: receiptJsonSnapshot,
           savedReference: refTrimmed,
         });
-        if (myGen !== requestGeneration) return;
+        if (!isCurrent()) return;
 
         if (refCmp.status !== 'match') {
           state.referenceMatched = false;
@@ -1592,9 +1664,10 @@ export function initZecSealApp(): void {
       if (hasPrivateInputs) {
         let wWei: bigint;
         try {
-          parseBscAccountToBytes(state.verifyBscAccount.trim());
-          wWei = parseWbnbToWei(state.verifyWbnb.trim());
+          parseBscAccountToBytes(verifyBscTrimmed);
+          wWei = parseWbnbToWei(verifyWbnbTrimmed);
         } catch {
+          if (!isCurrent()) return;
           state.referenceMatched = false;
           state.privateDetailsChecked = false;
           state.screen = 'details_differ';
@@ -1605,13 +1678,13 @@ export function initZecSealApp(): void {
 
         const priv = await workerBridge.call<{ ok: boolean; failureKind?: 'reference' | 'details'; reason?: string }>({
           type: 'compare_private',
-          receiptJson: state.receiptJson,
-          originalUri: state.verifyUri.trim(),
-          bscAccount: state.verifyBscAccount.trim(),
+          receiptJson: receiptJsonSnapshot,
+          originalUri: verifyUriTrimmed,
+          bscAccount: verifyBscTrimmed,
           wWeiStr: wWei.toString(),
           savedReference: hasSavedRef ? refTrimmed : undefined,
         });
-        if (myGen !== requestGeneration) return;
+        if (!isCurrent()) return;
 
         if (!priv.ok) {
           state.referenceMatched = false;
@@ -1647,7 +1720,7 @@ export function initZecSealApp(): void {
       state.screen = 'recheck_consent';
       render();
     } catch (err) {
-      if (isWorkerCancelledError(err) || myGen !== requestGeneration) return;
+      if (isWorkerCancelledError(err) || !isCurrent()) return;
       state.referenceMatched = false;
       state.privateDetailsChecked = false;
       state.inlineError = err instanceof Error ? err.message : 'Unable to compare receipt.';
@@ -1698,7 +1771,7 @@ export function initZecSealApp(): void {
         state.singleSourceBscOrigin = bOutcome.origin;
         const fallback = bOutcome.fallbackOrigin ?? null;
         state.fallbackBscOrigin =
-          fallback && fallback !== explicitFallback && BSC_ALLOWED_ORIGINS.includes(fallback)
+          !explicitFallback && fallback && BSC_ALLOWED_ORIGINS.includes(fallback)
             ? fallback
             : null;
       } else {
@@ -1940,6 +2013,8 @@ export function initZecSealApp(): void {
   // Header & Footer buttons
   brandResetBtn.addEventListener('click', () => fullWipe('initial'));
   headerOpenBtn.addEventListener('click', () => {
+    detachWallet();
+    compareGen++;
     state.disclosure = 'none';
     state.screen = 'open_file';
     render();
@@ -1951,18 +2026,7 @@ export function initZecSealApp(): void {
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
     if (!file) return;
-    if (file.size > 4096) {
-      fullWipe('invalid_receipt');
-      focusHeadlineOnFailure();
-      return;
-    }
-    void file.arrayBuffer().then(
-      (buf) => handleOpenedReceiptBytes(new Uint8Array(buf)),
-      () => {
-        fullWipe('invalid_receipt');
-        focusHeadlineOnFailure();
-      }
-    );
+    handleSelectedReceiptFile(file);
   });
 
   document.addEventListener('dragover', (e) => {
@@ -1972,18 +2036,7 @@ export function initZecSealApp(): void {
     e.preventDefault();
     const file = e.dataTransfer?.files?.[0];
     if (!file) return;
-    if (file.size > 4096) {
-      fullWipe('invalid_receipt');
-      focusHeadlineOnFailure();
-      return;
-    }
-    void file.arrayBuffer().then(
-      (buf) => handleOpenedReceiptBytes(new Uint8Array(buf)),
-      () => {
-        fullWipe('invalid_receipt');
-        focusHeadlineOnFailure();
-      }
-    );
+    handleSelectedReceiptFile(file);
   });
 
   // Immediate DOM/file clear + worker terminate on tab leave / unload / BFCache restore
